@@ -1,22 +1,37 @@
 //! # expert-forge
 //!
 //! Witnessed MoE expert surgery for GGUF models — the operation-policy CLI on
-//! top of the `gguf-mmap` container primitives (repack + `write_gguf`), the
+//! top of the `gguf-mmap` container primitives (repack + `write_gguf` + the
+//! file patch journal), the
 //! witness envelope of `fleet-cell` (quilt-cell/v1 + hash-chained tapes), and
 //! `box-state` energy labels. Sibling of gguf-mmap / moe-scan / fleet-cell in
 //! the SuperInstance fleet: zero third-party dependencies, `std` only, fleet
 //! conventions (`schema` first key, exit codes 0=ok / 1=findings / 2=error /
 //! 3=refused, `RESULT key=value` lines, honest labels beside every number).
 //!
-//! ## Verbs (0.1.0)
+//! ## Verbs (0.2.0)
 //!
-//! * `inventory` — exact expert census (packed-3D vs split layout, per-expert
-//!   byte sizes, router detection, metadata-vs-observed contradiction list).
-//! * `extract --expert E...` — new model keeping only the named experts.
-//! * `prune --keep-top K --scores S` — keep the top-K experts by *supplied*
-//!   importance scores (0.1.0 never computes scores itself).
+//! * `inventory` — exact expert census, **addressable per layer** (packed-3D
+//!   vs split layout, `blk.N` keys, per-expert byte sizes, split naming
+//!   templates, router detection, metadata-vs-observed contradiction list).
+//! * `extract --expert E... -o OUT` — new model keeping only the named
+//!   experts uniformly; `extract --layer L --expert E... -o OUT` targets ONE
+//!   layer's expert set, every other layer untouched.
+//! * `prune --keep-top K --scores S` — flat uniform top-K by *supplied*
+//!   scores; **`prune --rosters R`** (0.2 headline) — per-layer rosters:
+//!   keep-lists or score maps keyed by layer, absent layers untouched by
+//!   default (`--absent flat` opts into the uniform fallback explicitly).
 //! * `glue BASE DONOR --expert E` — replace expert E's weights in base with
-//!   the donor's, hard preflight on arch/dtype/shape.
+//!   the donor's, hard preflight on arch/dtype/shape; packed layouts now
+//!   **stream** (repack + file-journal slice patches, no whole-tensor RAM
+//!   staging) and the splice is undoable through its journal; `--stage-bytes`
+//!   keeps the 0.1 staging path.
+//! * `modify FILE --tensor NAME --offset O --bytes HEX|@FILE` — single-tensor
+//!   byte edit through gguf-mmap's file journal (PatchRecord family: sha256
+//!   before/after + backup + undo) — the on-disk sibling of experiment #13's
+//!   live `/proc` patches.
+//! * `undo JOURNAL --file FILE` — replay a journal backwards; tamper is
+//!   detected and flagged, the restore is byte-identical (asserted by digest).
 //!
 //! Every op emits an `expert-forge/v1` JSON report carrying whole-file sha256
 //! of inputs and output, per-tensor digests from the repack report or the
@@ -68,8 +83,12 @@
 //! * Importance scores are caller-supplied; nothing here ranks experts (that
 //!   is experiment #13 on live servers, `moe-scan` hot/cold is a weight-ge
 //!   heuristic — its README says so).
-//! * Ops assume one uniform expert roster across layers (mixed per-layer
-//!   rosters are 0.2 scope).
+//! * Per-layer rosters (0.2) with MIXED kept counts remove `*.expert_count`
+//!   metadata (a scalar cannot describe them) and llama.cpp assumes uniform
+//!   counts — mixed-count files are evidence artifacts, not servable models.
+//! * COMPOSE (weight-diff deltas -> edits) is 0.3 scope: weight-diff 0.2.0
+//!   (whole-file a/b sha256 digest fields) was not live on crates.io at
+//!   release time — see the CHANGELOG.
 //! * The router keeps base semantics under glue (donor router columns are not
 //!   copied); cross-dtype glue is refused (needs fleet-cert bounds).
 //! * llama.cpp generation smokes are NOT part of the gate — reparse, table

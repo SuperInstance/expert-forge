@@ -26,7 +26,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use fleet_cell::json::Value as J;
-use gguf_mmap::{write_gguf, GgufFile, GgufSpec, RepackEdits, RepackError, SpecTensor, TensorSource, Value};
+use gguf_mmap::{write_gguf, GgufFile, GgufSpec, Journal, RepackEdits, RepackError, SpecTensor, TensorSource, Value};
 
 use crate::report::utc_now;
 use crate::scan::{census, classify, Census, Pattern, Role};
@@ -187,14 +187,59 @@ fn provenance_meta(meta: &mut Vec<(String, Value)>, op: &str, surgery: &str, sou
     meta.push(("expert-forge.timestamp_utc".into(), Value::Str(utc_now().into())));
 }
 
-/// EXTRACT / PRUNE: rebuild the model keeping only `keep` experts (deduped,
-/// sorted), uniformly across every MoE layer.
-///
-/// Router matrices (2-D, expert axis dims[1]) and router/expert biases (1-D,
-/// len == experts) are column-shrunk; shared experts and all non-MoE tensors
-/// are copied byte-identical; `*.expert_count` metadata is rewritten in the
-/// same pass. Split layouts renumber kept experts to `0..K-1` so router
-/// columns keep pointing at the right weights.
+/// One layer's shrink selection inside a rewrite plan.
+#[derive(Clone, Debug)]
+pub struct ShrinkPlan {
+    /// Layer index (`blk.N`).
+    pub layer: u32,
+    /// Experts the layer has (observed).
+    pub n: usize,
+    /// Experts kept, ascending, renumbered to `0..keep.len()-1`.
+    pub keep: Vec<usize>,
+    /// How this layer stores experts.
+    pub pattern: Pattern,
+    /// Provenance of the decision: `uniform` (flat list, 0.1 semantics),
+    /// `roster` (per-layer entry), `flat` (roster file absent-layer fallback
+    /// to `--scores`) or `untouched` (absent layers keep all experts).
+    pub origin: &'static str,
+}
+
+/// Policy for MoE layers that no roster entry names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AbsentPolicy {
+    /// Leave the layer byte-untouched (all experts kept). **Default in
+    /// 0.2.0** — the prune-demo's loud limit was extrapolating one layer's
+    /// evidence to every layer; untouched is the non-extrapolating choice.
+    Untouched,
+    /// Fall back to the flat `--scores` + `--keep-top` selection (explicit
+    /// `--absent flat`; requires both).
+    Flat,
+}
+
+impl AbsentPolicy {
+    /// Stable snake_case tag.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AbsentPolicy::Untouched => "untouched",
+            AbsentPolicy::Flat => "flat",
+        }
+    }
+}
+
+/// Uniform expert count over all layers, or a Usage error. Still used by the
+/// 0.1-style flat prune (`--scores` without `--rosters`).
+pub fn flat_uniform(c: &Census) -> ForgeResult<usize> {
+    let n = uniform_experts(c)?;
+    for l in &c.layers[1..] {
+        if l.pattern != c.layers[0].pattern {
+            return Err(ForgeError::Usage("mixed packed/split layouts in one file: a flat uniform roster is ambiguous, use --rosters".into()));
+        }
+    }
+    Ok(n)
+}
+
+/// EXTRACT / PRUNE (0.1 flat semantics): rebuild keeping `keep` experts in
+/// EVERY MoE layer. Delegates to the per-layer engine with a uniform plan.
 pub fn shrink_file(
     input: &Path,
     output: &Path,
@@ -204,32 +249,143 @@ pub fn shrink_file(
     spot_all: bool,
     max_ram_bytes: u64,
 ) -> ForgeResult<OpOutcome> {
+    let g = GgufFile::open(input)?;
+    let c = census(&g);
+    let n = flat_uniform(&c)?;
     let mut keep: Vec<usize> = keep.to_vec();
     keep.sort_unstable();
     keep.dedup();
-    let g = GgufFile::open(input)?;
-    let c = census(&g);
-    let n = uniform_experts(&c)?;
     if keep.is_empty() {
         return Err(ForgeError::Usage("no experts kept".into()));
     }
     if let Some(&bad) = keep.iter().find(|e| **e >= n) {
         return Err(ForgeError::Usage(format!("expert {bad} is out of range (file has experts 0..{n})")));
     }
-    let k = keep.len();
-    let pat = c.layers[0].pattern;
+    let plans: Vec<ShrinkPlan> = c.layers.iter().map(|l| ShrinkPlan { layer: l.layer, n, keep: keep.clone(), pattern: l.pattern, origin: "uniform" }).collect();
+    shrink_file_planned(input, output, &plans, "flat", op, selection_extra, spot_all, max_ram_bytes)
+}
+
+/// Build per-layer plans from a parsed roster map (0.2 headline: the
+/// prune-demo proved one-layer evidence must not be extrapolated uniformly).
+pub fn build_roster_plans(
+    c: &Census,
+    rosters: &RosterMap,
+    absent: AbsentPolicy,
+    flat: Option<(&BTreeMap<usize, f64>, usize)>,
+    default_top: Option<usize>,
+) -> ForgeResult<Vec<ShrinkPlan>> {
+    if c.layers.is_empty() {
+        return Err(ForgeError::Usage("no MoE expert tensors found in this file".into()));
+    }
+    if let Some(unknown) = rosters.keys().find(|k| !c.layers.iter().any(|l| l.layer == **k)) {
+        let known: Vec<u32> = c.layers.iter().map(|l| l.layer).collect();
+        return Err(ForgeError::Usage(format!("rosters name unknown layer {unknown} (file MoE layers: {known:?})")));
+    }
+    let mut plans = Vec::new();
+    for l in &c.layers {
+        let n = l.n_experts.ok_or_else(|| ForgeError::Usage(format!("layer {} has no usable expert evidence", l.layer)))?;
+        let (keep, origin) = match rosters.get(&l.layer) {
+            None => match absent {
+                AbsentPolicy::Untouched => ((0..n).collect::<Vec<_>>(), "untouched"),
+                AbsentPolicy::Flat => {
+                    let (scores, k) = flat.ok_or_else(|| ForgeError::Usage(format!("layer {} has no roster and --absent flat needs --scores + --keep-top", l.layer)))?;
+                    (roster_top_k(scores, k, n, l.layer)?, "flat")
+                }
+            },
+            Some(e) => {
+                if e.keep_all {
+                    ((0..n).collect::<Vec<_>>(), "roster")
+                } else if let Some(keep) = &e.keep {
+                    let mut v = keep.clone();
+                    v.sort_unstable();
+                    v.dedup();
+                    if v.is_empty() {
+                        return Err(ForgeError::Usage(format!("roster layer {}: keep list is empty", l.layer)));
+                    }
+                    if let Some(&bad) = v.iter().find(|x| **x >= n) {
+                        return Err(ForgeError::Usage(format!("roster layer {}: expert {bad} out of range (layer has 0..{n})", l.layer)));
+                    }
+                    (v, "roster")
+                } else if let Some(sc) = &e.scores {
+                    let k = e.keep_top.or(default_top).ok_or_else(|| ForgeError::Usage(format!("roster layer {}: scores given but no keep_top (set it per entry or pass --keep-top as the default)", l.layer)));
+                    let k = match k {
+                        Ok(k) => k,
+                        Err(e) => return Err(e),
+                    };
+                    (roster_top_k(sc, k, n, l.layer)?, "roster")
+                } else {
+                    return Err(ForgeError::Usage(format!("roster layer {}: entry has none of keep / scores / keep_all", l.layer)));
+                }
+            }
+        };
+        plans.push(ShrinkPlan { layer: l.layer, n, keep, pattern: l.pattern, origin });
+    }
+    Ok(plans)
+}
+
+fn roster_top_k(scores: &BTreeMap<usize, f64>, k: usize, n: usize, layer: u32) -> ForgeResult<Vec<usize>> {
+    let missing: Vec<usize> = (0..n).filter(|i| !scores.contains_key(i)).collect();
+    if !missing.is_empty() {
+        return Err(ForgeError::Usage(format!("roster layer {layer}: scores must cover every expert 0..{n}; missing {missing:?}")));
+    }
+    if k == 0 || k > n {
+        return Err(ForgeError::Usage(format!("roster layer {layer}: keep_top {k} out of range (layer has {n} experts)")));
+    }
+    Ok(top_k(scores, k))
+}
+
+/// EXTRACT / PRUNE / roster engine: rebuild the container per `plans`.
+/// Router matrices and router/expert biases are column-shrunk to the kept set
+/// of their OWN layer; layers whose plan keeps every expert are copied
+/// verbatim; `*.expert_count` metadata is rewritten when every layer ends up
+/// with the same kept count, and REMOVED (never left lying) when kept counts
+/// differ — a scalar cannot describe a mixed roster, and llama.cpp cannot load
+/// one either (honesty note carries the warning).
+pub fn shrink_file_planned(
+    input: &Path,
+    output: &Path,
+    plans: &[ShrinkPlan],
+    roster_mode: &'static str,
+    op: &'static str,
+    selection_extra: Vec<(&'static str, J)>,
+    spot_all: bool,
+    max_ram_bytes: u64,
+) -> ForgeResult<OpOutcome> {
+    if plans.is_empty() || plans.iter().any(|p| p.keep.is_empty()) {
+        return Err(ForgeError::Usage("every planned layer must keep at least one expert".into()));
+    }
+    let g = GgufFile::open(input)?;
+    let c = census(&g);
+    let by_layer: BTreeMap<u32, &ShrinkPlan> = plans.iter().map(|p| (p.layer, p)).collect();
+    if c.layers.len() != plans.len() || c.layers.iter().any(|l| !by_layer.contains_key(&l.layer)) {
+        return Err(ForgeError::Usage("plan does not cover exactly the file's MoE layers".into()));
+    }
+    let counts: Vec<usize> = plans.iter().map(|p| p.keep.len()).collect();
+    let uniform_count = counts.iter().all(|x| *x == counts[0]);
+    let k_all = counts[0];
     let (in_sha, in_size) = sha256_file(input)?;
 
-    // --- metadata: copy, rewrite expert counts, stamp provenance ---
+    // --- metadata ---
     let mut meta: Vec<(String, Value)> = g.metadata().to_vec();
     let mut updated_keys = Vec::new();
-    for (key, v) in meta.iter_mut() {
-        if key.ends_with("expert_count") && v.as_u64().is_some() {
-            *v = crate::scan::remap_int(v, k as u64);
-            updated_keys.push(key.clone());
+    let mut removed_keys = Vec::new();
+    if uniform_count {
+        for (key, v) in meta.iter_mut() {
+            if key.ends_with("expert_count") && v.as_u64().is_some() {
+                *v = crate::scan::remap_int(v, k_all as u64);
+                updated_keys.push(key.clone());
+            }
         }
+    } else {
+        meta.retain(|(key, v)| {
+            let drop = key.ends_with("expert_count") && v.as_u64().is_some();
+            if drop {
+                removed_keys.push(key.clone());
+            }
+            !drop
+        });
     }
-    let surgery = format!("{op}: kept experts {keep:?} of {n}, uniformly across {} MoE layers (pattern {})", c.layers.len(), pat.as_str());
+    let surgery = describe_plans(plans, roster_mode, op, c.layers.len());
     provenance_meta(&mut meta, op, &surgery, &[in_sha.clone()]);
     let alignment = meta.iter().find(|(k, _)| k == "general.alignment").and_then(|(_, v)| v.as_u64());
 
@@ -247,8 +403,19 @@ pub fn shrink_file(
                 continue;
             }
         };
-        match (cl.role, cl.expert, pat) {
+        let sp = by_layer.get(&cl.layer).expect("plan covers every MoE layer");
+        let n = sp.n;
+        let keep: &[usize] = &sp.keep;
+        let k = keep.len();
+        let untouched = k == n && keep.iter().enumerate().all(|(i, e)| *e == i);
+        match (cl.role, cl.expert, sp.pattern) {
             (role, None, Pattern::Packed3D) if role.is_expert_weight() => {
+                if untouched {
+                    let data = g.read_tensor_bytes(t)?;
+                    staged_bytes += data.len() as u64;
+                    plan.push((t.name.clone(), t.dims.clone(), t.dtype.code, data));
+                    continue;
+                }
                 if t.n_dims() != 3 || t.dims[2] as usize != n {
                     return Err(ForgeError::Usage(format!("{}: packed expert axis {:?} contradicts layer expert count {n}", t.name, t.dims)));
                 }
@@ -258,7 +425,7 @@ pub fn shrink_file(
                     return Err(ForgeError::Usage(format!("{}: tensor bytes not evenly divisible by expert count", t.name)));
                 }
                 let mut data = Vec::with_capacity(bpe as usize * k);
-                for &e in &keep {
+                for &e in keep {
                     data.extend_from_slice(&g.read_tensor_chunk(t, e as u64 * bpe, bpe as usize)?);
                 }
                 let mut dims = t.dims.clone();
@@ -267,6 +434,12 @@ pub fn shrink_file(
                 plan.push((t.name.clone(), dims, t.dtype.code, data));
             }
             (role, Some(idx), Pattern::PerExpert) if role.is_expert_weight() => {
+                if untouched {
+                    let data = g.read_tensor_bytes(t)?;
+                    staged_bytes += data.len() as u64;
+                    plan.push((t.name.clone(), t.dims.clone(), t.dtype.code, data));
+                    continue;
+                }
                 let pos = match keep.binary_search(&idx) {
                     Ok(p) => p,
                     Err(_) => {
@@ -280,6 +453,12 @@ pub fn shrink_file(
                 plan.push((new_name, t.dims.clone(), t.dtype.code, data));
             }
             (Role::Router, None, _) => {
+                if untouched {
+                    let data = g.read_tensor_bytes(t)?;
+                    staged_bytes += data.len() as u64;
+                    plan.push((t.name.clone(), t.dims.clone(), t.dtype.code, data));
+                    continue;
+                }
                 if t.n_dims() != 2 || t.dims[1] as usize != n {
                     return Err(ForgeError::Usage(format!("{}: router dims {:?} contradict expert count {n}", t.name, t.dims)));
                 }
@@ -289,7 +468,7 @@ pub fn shrink_file(
                     return Err(ForgeError::Usage(format!("{}: router bytes not divisible by expert count", t.name)));
                 }
                 let mut data = Vec::with_capacity(col as usize * k);
-                for &e in &keep {
+                for &e in keep {
                     data.extend_from_slice(&g.read_tensor_chunk(t, e as u64 * col, col as usize)?);
                 }
                 let mut dims = t.dims.clone();
@@ -298,6 +477,12 @@ pub fn shrink_file(
                 plan.push((t.name.clone(), dims, t.dtype.code, data));
             }
             (role @ (Role::RouterBias | Role::ExpertBias), None, _) => {
+                if untouched {
+                    let data = g.read_tensor_bytes(t)?;
+                    staged_bytes += data.len() as u64;
+                    plan.push((t.name.clone(), t.dims.clone(), t.dtype.code, data));
+                    continue;
+                }
                 if t.n_dims() != 1 || t.dims[0] as usize != n {
                     return Err(ForgeError::Usage(format!("{}: {} axis {:?} contradicts expert count {n}", t.name, role.as_str(), t.dims)));
                 }
@@ -307,7 +492,7 @@ pub fn shrink_file(
                     return Err(ForgeError::Usage(format!("{}: bias bytes not divisible by expert count", t.name)));
                 }
                 let mut data = Vec::with_capacity(el as usize * k);
-                for &e in &keep {
+                for &e in keep {
                     data.extend_from_slice(&g.read_tensor_chunk(t, e as u64 * el, el as usize)?);
                 }
                 let mut dims = t.dims.clone();
@@ -315,7 +500,6 @@ pub fn shrink_file(
                 staged_bytes += data.len() as u64;
                 plan.push((t.name.clone(), dims, t.dtype.code, data));
             }
-            // shared experts, dense FFN, anything else classified or not: verbatim
             _ => {
                 let data = g.read_tensor_bytes(t)?;
                 staged_bytes += data.len() as u64;
@@ -332,7 +516,6 @@ pub fn shrink_file(
         )));
     }
 
-    // source-side digests of everything we plan to write
     let digests: Vec<(String, Vec<u64>, u32, u64, String)> = plan
         .iter()
         .map(|(name, dims, code, data)| (name.clone(), dims.clone(), *code, data.len() as u64, gguf_mmap::sha256_hex(data)))
@@ -350,8 +533,6 @@ pub fn shrink_file(
 
     let part = part_path(output);
     write_gguf(&part, &spec)?;
-
-    // --- rewrite gate (mirrors the repack gate; no bypass) ---
     let (spot, offsets, data_start, out_size) = verify_rewrite(&part, &digests, spot_all).map_err(ForgeError::Gate)?;
     let (out_sha, _) = sha256_file(&part)?;
     fs::rename(&part, output)?;
@@ -363,15 +544,36 @@ pub fn shrink_file(
         .collect();
     let n_rows = rows.len();
 
+    let per_layer: Vec<J> = plans
+        .iter()
+        .map(|p| {
+            J::obj(vec![
+                ("layer", J::num_u(p.layer as u64)),
+                ("key", J::Str(format!("blk.{}", p.layer))),
+                ("pattern", J::Str(p.pattern.as_str().to_string())),
+                ("original_experts", J::num_u(p.n as u64)),
+                ("kept_experts", J::Arr(p.keep.iter().map(|e| J::num_u(*e as u64)).collect())),
+                ("kept_count", J::num_u(p.keep.len() as u64)),
+                ("origin", J::Str(p.origin.to_string())),
+            ])
+        })
+        .collect();
+
+    let all_same_keep = plans.iter().all(|p| p.keep == plans[0].keep);
     let mut sel_pairs: Vec<(String, J)> = vec![
-        ("kept_experts".into(), J::Arr(keep.iter().map(|e| J::num_u(*e as u64)).collect())),
-        ("kept_count".into(), expert_axis_meta(k as u64)),
-        ("original_experts".into(), expert_axis_meta(n as u64)),
-        ("pattern".into(), J::Str(pat.as_str().to_string())),
-        ("moe_layers".into(), expert_axis_meta(c.layers.len() as u64)),
-        ("router_handling".into(), J::Str("column-shrunk to kept experts, same order".into())),
+        ("kept_experts".into(), if all_same_keep { J::Arr(plans[0].keep.iter().map(|e| J::num_u(*e as u64)).collect()) } else { J::Null }),
+        ("kept_count".into(), if uniform_count { J::num_u(k_all as u64) } else { J::Null }),
+        ("kept_counts_mixed".into(), J::Bool(!uniform_count)),
+        ("original_experts".into(), if plans.iter().all(|p| p.n == plans[0].n) { J::num_u(plans[0].n as u64) } else { J::Null }),
+        ("pattern".into(), if plans.iter().all(|p| p.pattern == plans[0].pattern) { J::Str(plans[0].pattern.as_str().to_string()) } else { J::Str("mixed".into()) }),
+        ("moe_layers".into(), expert_axis_meta(plans.len() as u64)),
+        ("roster_mode".into(), J::Str(roster_mode.to_string())),
+        ("untouched_layers".into(), J::Arr(plans.iter().filter(|p| p.origin == "untouched").map(|p| J::num_u(p.layer as u64)).collect())),
+        ("router_handling".into(), J::Str("column-shrunk per layer to that layer's kept experts, same order; untouched layers keep full router columns".into())),
         ("expert_count_metadata".into(), J::Arr(updated_keys.iter().map(|s| J::Str(s.clone())).collect())),
+        ("expert_count_metadata_removed".into(), J::Arr(removed_keys.iter().map(|s| J::Str(s.clone())).collect())),
         ("tensors_dropped".into(), expert_axis_meta(dropped_tensors as u64)),
+        ("per_layer".into(), J::Arr(per_layer)),
     ];
     sel_pairs.extend(selection_extra.into_iter().map(|(a, b)| (a.to_string(), b)));
 
@@ -398,7 +600,7 @@ pub fn shrink_file(
         ("size_bytes", J::num_u(out_size)),
         ("sha256", J::Str(out_sha)),
         ("tensor_count", expert_axis_meta(n_rows as u64)),
-        ("expert_count", expert_axis_meta(k as u64)),
+        ("expert_count", if uniform_count { J::num_u(k_all as u64) } else { J::Null }),
         ("verified", J::Bool(true)),
     ]);
 
@@ -409,18 +611,44 @@ pub fn shrink_file(
         ("architecture", c.architecture.clone().map(J::Str).unwrap_or(J::Null)),
         ("tensor_count", expert_axis_meta(c.tensor_count as u64)),
         ("expert_count_meta", J::Arr(c.expert_count_meta.iter().map(|(kk, nn)| J::obj(vec![("key", J::Str(kk.clone())), ("value", J::num_u(*nn))])).collect())),
-        ("pattern", J::Str(pat.as_str().to_string())),
+        ("pattern", J::Str(if plans.iter().all(|p| p.pattern == plans[0].pattern) { plans[0].pattern.as_str().to_string() } else { "mixed".into() })),
         ("moe_layers", expert_axis_meta(c.layers.len() as u64)),
         ("pre_existing_mismatches", J::Arr(c.mismatches.iter().map(|s| J::Str(s.clone())).collect())),
     ])];
 
     let mut honesty = base_honesty();
     honesty.push(format!(
-        "rewrite staged {} MiB of tensor data in RAM; every MoE layer keeps one uniform expert roster (mixed per-layer rosters are 0.2 scope)",
-        staged_bytes / (1 << 20)
+        "rewrite staged {} MiB of tensor data in RAM; roster mode: {roster_mode}; {} MoE layers addressed individually",
+        staged_bytes / (1 << 20),
+        plans.len()
     ));
+    if !uniform_count {
+        honesty.push("kept expert counts DIFFER per layer, so *.expert_count metadata was REMOVED (a scalar cannot describe it) — llama.cpp assumes a uniform expert count and will refuse this container; mixed-count files are for per-layer experimentation and evidence, not serving".into());
+    }
+    if roster_mode == "rosters" {
+        honesty.push("layers absent from the roster kept ALL experts (untouched) unless --absent flat was passed — no silent cross-layer extrapolation".into());
+    }
 
     Ok(OpOutcome { op, inputs, selection: J::Obj(sel_pairs), output: output_obj, journal, honesty })
+}
+
+fn describe_plans(plans: &[ShrinkPlan], roster_mode: &str, op: &str, n_layers: usize) -> String {
+    let counts: Vec<usize> = plans.iter().map(|p| p.keep.len()).collect();
+    if roster_mode == "flat" {
+        format!("{op}: kept experts {:?} of {}, uniformly across {n_layers} MoE layers", plans[0].keep, plans[0].n)
+    } else if counts.iter().all(|c| *c == counts[0]) && plans.iter().all(|p| p.keep == plans[0].keep) {
+        format!("{op}: per-layer rosters agreeing on one kept set {:?} across {} layers", plans[0].keep, plans.len())
+    } else {
+        let mut s = format!("{op}: per-layer rosters across {} layers (", plans.len());
+        for (i, p) in plans.iter().enumerate() {
+            if i > 0 {
+                s.push_str("; ");
+            }
+            s.push_str(&format!("blk.{} keep {}/{} via {}", p.layer, p.keep.len(), p.n, p.origin));
+        }
+        s.push(')');
+        s
+    }
 }
 
 fn part_path(out: &Path) -> PathBuf {
@@ -470,14 +698,28 @@ fn verify_rewrite(part: &Path, digests: &[(String, Vec<u64>, u32, u64, String)],
     Ok((picks.len(), offsets, g.data_start(), g.file_size()))
 }
 
-/// GLUE: replace `expert`'s weights in `base` with the donor's (donor bytes ->
-/// output). Packed layouts splice the donor slice into a full-size copy of the
-/// base tensor and stream it through repack as `Bytes`; split layouts use
-/// `FromTensor` stream-copy. Preflight hard-refuses cross-arch, cross-pattern,
-/// cross-dtype, or cross-shape roles (cross-dtype glue is P3 research needing
-/// fleet-cert enclosure — see the lane doc). The donor's *router* is not
-/// copied in 0.1.0 (base routing is kept; honest note in every report).
-pub fn glue_file(base: &Path, donor: &Path, expert: usize, output: &Path, max_replace_bytes: u64) -> ForgeResult<OpOutcome> {
+/// One pending packed-slice splice for the streamed glue path.
+struct PendingPatch {
+    tensor: String,
+    offset_in_tensor: u64,
+    bytes: Vec<u8>,
+    sha_before: String,
+    sha_after: String,
+}
+
+/// GLUE: replace `expert`'s weights in `base` with the donor's (donor bytes
+/// -> output). Packed layouts stream in 0.2: repack restreams the base
+/// container (bounded chunk copies — `TensorSource::FromTensor` for the
+/// touched tensors), then each donor slice is written into the OUTPUT through
+/// the gguf-mmap FILE journal — same `PatchRecord` schema family as `modify`
+/// and experiment #13's live patches, so the tapes compose and the glue is
+/// itself undoable. Split layouts use `FromTensor` whole-tensor stream-copy
+/// (0.1 behavior). `stage_bytes = true` restores the 0.1 Bytes-staging path
+/// (kept as a fallback with the `--max-replace-mib` cap). Preflight
+/// hard-refuses cross-arch, cross-pattern, cross-dtype, or cross-shape roles
+/// (cross-dtype glue is P3 research needing fleet-cert enclosure). The
+/// donor's *router* is not copied (base routing is kept; honest note).
+pub fn glue_file(base: &Path, donor: &Path, expert: usize, output: &Path, max_replace_bytes: u64, stage_bytes: bool) -> ForgeResult<OpOutcome> {
     let bg = GgufFile::open(base)?;
     let dg = GgufFile::open(donor)?;
     let bc = census(&bg);
@@ -527,9 +769,9 @@ pub fn glue_file(base: &Path, donor: &Path, expert: usize, output: &Path, max_re
         }
     }
 
-    // RAM estimate for the packed Bytes staging
+    // RAM estimate only matters on the staged fallback path
     let mut estimate = 0u64;
-    if pat == Pattern::Packed3D {
+    if pat == Pattern::Packed3D && stage_bytes {
         for bl in &bc.layers {
             for role in [Role::Gate, Role::Up, Role::Down] {
                 estimate += bl.roles[role.as_str()].byte_len.unwrap_or(0);
@@ -537,7 +779,7 @@ pub fn glue_file(base: &Path, donor: &Path, expert: usize, output: &Path, max_re
         }
         if max_replace_bytes > 0 && estimate > max_replace_bytes {
             return Err(ForgeError::Refused(format!(
-                "packed glue stages {} MiB of replaced tensors in RAM, above --max-replace-mib {} (raise the limit deliberately; the box must have the headroom)",
+                "--stage-bytes packed glue stages {} MiB of replaced tensors in RAM, above --max-replace-mib {} (the default 0.2 path streams + journals and needs no staging; raise the limit only to force the fallback)",
                 estimate / (1 << 20),
                 max_replace_bytes / (1 << 20)
             )));
@@ -546,6 +788,7 @@ pub fn glue_file(base: &Path, donor: &Path, expert: usize, output: &Path, max_re
 
     let mut replace: Vec<(String, TensorSource)> = Vec::new();
     let mut swapped_regions: Vec<J> = Vec::new();
+    let mut pending: Vec<PendingPatch> = Vec::new();
     for (bl, dl) in bc.layers.iter().zip(dc.layers.iter()) {
         for role in [Role::Gate, Role::Up, Role::Down] {
             let br = &bl.roles[role.as_str()];
@@ -555,21 +798,44 @@ pub fn glue_file(base: &Path, donor: &Path, expert: usize, output: &Path, max_re
                     let bt = bg.tensor(&br.name).expect("census name").clone();
                     let dt = dg.tensor(&dr.name).expect("census name").clone();
                     let bpe = bt.byte_len().unwrap() / bn as u64;
-                    let off = expert * bpe as usize;
-                    let donor_slice = dg.read_tensor_chunk(&dt, expert as u64 * bpe, bpe as usize)?;
-                    let mut new = bg.read_tensor_bytes(&bt)?;
-                    let before = gguf_mmap::sha256_hex(&new[off..off + bpe as usize]);
-                    new[off..off + bpe as usize].copy_from_slice(&donor_slice);
-                    let after = gguf_mmap::sha256_hex(&new[off..off + bpe as usize]);
-                    swapped_regions.push(J::obj(vec![
-                        ("tensor", J::Str(bt.name.clone())),
-                        ("offset_in_tensor", J::num_u(off as u64)),
-                        ("len", J::num_u(bpe)),
-                        ("sha256_before", J::Str(before)),
-                        ("sha256_after", J::Str(after.clone())),
-                        ("donor_slice_sha256", J::Str(gguf_mmap::sha256_hex(&donor_slice))),
-                    ]));
-                    replace.push((bt.name.clone(), TensorSource::Bytes(new)));
+                    let off = expert as u64 * bpe;
+                    let donor_slice = dg.read_tensor_chunk(&dt, off, bpe as usize)?;
+                    let before = ggslice_sha(&bg, &bt, off, bpe as usize)?;
+                    let after = gguf_mmap::sha256_hex(&donor_slice);
+                    if stage_bytes {
+                        let mut new = bg.read_tensor_bytes(&bt)?;
+                        new[off as usize..off as usize + bpe as usize].copy_from_slice(&donor_slice);
+                        swapped_regions.push(J::obj(vec![
+                            ("tensor", J::Str(bt.name.clone())),
+                            ("offset_in_tensor", J::num_u(off)),
+                            ("len", J::num_u(bpe)),
+                            ("sha256_before", J::Str(before)),
+                            ("sha256_after", J::Str(after.clone())),
+                            ("donor_slice_sha256", J::Str(after)),
+                            ("method", J::Str("bytes-staged".into())),
+                        ]));
+                        replace.push((bt.name.clone(), TensorSource::Bytes(new)));
+                    } else {
+                        // streamed: repack restreams the base tensor (FromTensor,
+                        // bounded chunks), then the slice lands via the file journal
+                        replace.push((bt.name.clone(), TensorSource::FromTensor { file: &bg, tensor: bt.clone() }));
+                        pending.push(PendingPatch {
+                            tensor: bt.name.clone(),
+                            offset_in_tensor: off,
+                            sha_before: before.clone(),
+                            sha_after: after.clone(),
+                            bytes: donor_slice.clone(),
+                        });
+                        swapped_regions.push(J::obj(vec![
+                            ("tensor", J::Str(bt.name.clone())),
+                            ("offset_in_tensor", J::num_u(off)),
+                            ("len", J::num_u(bpe)),
+                            ("sha256_before", J::Str(before)),
+                            ("sha256_after", J::Str(after.clone())),
+                            ("donor_slice_sha256", J::Str(after)),
+                            ("method", J::Str("repack-stream + file-journal patch".into())),
+                        ]));
+                    }
                 }
                 Pattern::PerExpert => {
                     let bname = expert_name(&br.name, expert)?;
@@ -594,10 +860,11 @@ pub fn glue_file(base: &Path, donor: &Path, expert: usize, output: &Path, max_re
     }
 
     let surgery = format!(
-        "glue: expert {expert} of {} layers from donor {} (sha256 {donor_sha}) into base (sha256 {base_sha}), pattern {}",
+        "glue: expert {expert} of {} layers from donor {} (sha256 {donor_sha}) into base (sha256 {base_sha}), pattern {}, {}",
         bc.layers.len(),
         donor.display(),
-        pat.as_str()
+        pat.as_str(),
+        if stage_bytes { "bytes-staged (0.1 fallback)" } else if pat == Pattern::Packed3D { "streamed + journaled slice patches (0.2)" } else { "FromTensor stream-copy" }
     );
     let mut set_metadata: Vec<(String, Value)> = Vec::new();
     provenance_meta(&mut set_metadata, "glue", &surgery, &[base_sha.clone(), donor_sha.clone()]);
@@ -605,15 +872,58 @@ pub fn glue_file(base: &Path, donor: &Path, expert: usize, output: &Path, max_re
     let edits = RepackEdits { replace_tensors: replace, set_metadata, ..Default::default() };
     let report = bg.repack(output, &edits)?;
 
-    let journal = J::obj(vec![
-        ("method", J::Str("repack".into())),
-        ("gguf_repack", J::parse(&report.to_json()).map_err(|e| ForgeError::Witness(format!("repack report parse: {e}")))?),
-        ("swapped_regions", J::Arr(swapped_regions)),
-    ]);
+    // --- 0.2 streamed packed path: patch the output slices through the file journal ---
+    let mut journal_extra: Vec<(String, J)> = Vec::new();
+    let mut out_sha = report.output_sha256.clone();
+    let mut out_size = report.file_size;
+    if !pending.is_empty() {
+        let jpath = glue_journal_path(output);
+        if let Some(p) = jpath.parent() {
+            if !p.as_os_str().is_empty() {
+                fs::create_dir_all(p).map_err(|e| ForgeError::Usage(format!("journal dir {}: {e}", p.display())))?;
+            }
+        }
+        let og = GgufFile::open_rw(output)?;
+        let mut journal = Journal::open(&jpath)?;
+        for pp in &pending {
+            let t = og.tensor(&pp.tensor).ok_or_else(|| ForgeError::Gate(format!("repacked output lost tensor {}", pp.tensor)))?.clone();
+            let rec = journal.patch(&og, &t, pp.offset_in_tensor, &pp.bytes)?;
+            if rec.sha256_before != pp.sha_before || rec.sha256_after != pp.sha_after {
+                return Err(ForgeError::Gate(format!("journal digest disagreement on {}: before {} vs {}", pp.tensor, rec.sha256_before, pp.sha_before)));
+            }
+        }
+        let mismatches = journal.verify(&og)?;
+        if mismatches != 0 {
+            return Err(ForgeError::Gate(format!("post-patch journal verify: {mismatches} regions do not match the donor digests")));
+        }
+        let warns = og.validate()?;
+        if !warns.is_empty() {
+            return Err(ForgeError::Gate(format!("post-patch validate warnings: {warns:?}")));
+        }
+        // repack's digest covers the pre-patch container — recompute honestly
+        let (sha256, size) = sha256_file(output)?;
+        out_sha = sha256;
+        out_size = size;
+        journal_extra.push(("patch_journal".to_string(), J::obj(vec![
+            ("path", J::Str(jpath.display().to_string())),
+            ("backup_dir", J::Str(format!("{}.d", jpath.display()))),
+            ("records", J::Arr(journal.records().iter().map(record_json).collect())),
+            ("verified_mismatches", J::num_u(0)),
+            ("undo", J::Str(format!("expert-forge undo {} --file {}", jpath.display(), output.display()))),
+        ])));
+    }
+
+    let mut journal_pairs: Vec<(String, J)> = vec![
+        ("method".to_string(), J::Str("repack".into())),
+        ("gguf_repack".to_string(), J::parse(&report.to_json()).map_err(|e| ForgeError::Witness(format!("repack report parse: {e}")))?),
+    ];
+    journal_pairs.extend(journal_extra);
+    journal_pairs.push(("swapped_regions".to_string(), J::Arr(swapped_regions)));
+    let journal = J::Obj(journal_pairs);
     let output_obj = J::obj(vec![
         ("path", J::Str(report.output_path.display().to_string())),
-        ("size_bytes", J::num_u(report.file_size)),
-        ("sha256", J::Str(report.output_sha256.clone())),
+        ("size_bytes", J::num_u(out_size)),
+        ("sha256", J::Str(out_sha)),
         ("tensor_count", expert_axis_meta(report.tensor_count as u64)),
         ("expert_count", expert_axis_meta(bn as u64)),
         ("verified", J::Bool(report.verified)),
@@ -623,7 +933,8 @@ pub fn glue_file(base: &Path, donor: &Path, expert: usize, output: &Path, max_re
         ("direction", J::Str("donor -> base; every other byte of base is preserved".into())),
         ("pattern", J::Str(pat.as_str().to_string())),
         ("moe_layers", expert_axis_meta(bc.layers.len() as u64)),
-        ("router_handling", J::Str("router/expert-bias columns NOT taken from donor in 0.1.0 (base routing kept)".into())),
+        ("staging", J::Str(if stage_bytes { "bytes-staged".into() } else { "streamed".into() })),
+        ("router_handling", J::Str("router/expert-bias columns NOT taken from donor (base routing kept)".into())),
         ("preflight", J::obj(vec![
             ("arch_equal", J::Bool(true)),
             ("layers_equal", J::Bool(true)),
@@ -652,13 +963,44 @@ pub fn glue_file(base: &Path, donor: &Path, expert: usize, output: &Path, max_re
     ];
     let mut honesty = base_honesty();
     if pat == Pattern::Packed3D {
-        honesty.push(format!("packed glue stages ~{} MiB of spliced tensors in RAM before repack; split glue streams via FromTensor", estimate / (1 << 20)));
+        if stage_bytes {
+            honesty.push(format!("--stage-bytes: packed glue staged ~{} MiB of spliced tensors in RAM before repack (0.1 fallback path)", estimate / (1 << 20)));
+        } else {
+            honesty.push("packed glue streams: repack restreams base tensors in bounded chunks and the donor slices land through the gguf-mmap file journal (no whole-tensor RAM staging, no --max-replace-mib ceiling; the journal makes the splice undoable)".into());
+        }
     } else {
         honesty.push("split glue streams donor bytes via TensorSource::FromTensor (bounded chunk copies)".into());
     }
-    honesty.push("cross-dtype / cross-shape glue refused preflight in 0.1.0; re-quantized glue needs fleet-cert bounds (lane doc P3)".into());
+    honesty.push("cross-dtype / cross-shape glue refused preflight; re-quantized glue needs fleet-cert bounds (lane doc P3)".into());
 
     Ok(OpOutcome { op: "glue", inputs, selection, output: output_obj, journal, honesty })
+}
+
+fn ggslice_sha(g: &GgufFile, t: &gguf_mmap::TensorInfo, off: u64, len: usize) -> ForgeResult<String> {
+    Ok(gguf_mmap::sha256_hex(&g.read_tensor_chunk(t, off, len)?))
+}
+
+/// Default glue journal path: `<output>.glue.journal.jsonl` (backups in
+/// `<output>.glue.journal.jsonl.d/`).
+pub fn glue_journal_path(output: &Path) -> PathBuf {
+    let mut s = output.as_os_str().to_os_string();
+    s.push(".glue.journal.jsonl");
+    PathBuf::from(s)
+}
+
+/// Render one PatchRecord in the journal-schema family (field names kept
+/// byte-identical to gguf-mmap's on-disk JSON so tapes compose).
+pub fn record_json(r: &gguf_mmap::PatchRecord) -> J {
+    J::obj(vec![
+        ("ts", J::num_f(r.ts)),
+        ("tensor", J::Str(r.tensor.clone())),
+        ("file_offset", J::num_u(r.file_offset)),
+        ("len", J::num_u(r.len as u64)),
+        ("sha256_before", J::Str(r.sha256_before.clone())),
+        ("sha256_after", J::Str(r.sha256_after.clone())),
+        ("backup_path", J::Str(r.backup_path.clone())),
+        ("target", J::Str(r.target.clone())),
+    ])
 }
 
 /// Parse an importance-scores payload: either a path to a JSON file or an
@@ -712,6 +1054,417 @@ pub fn top_k(scores: &BTreeMap<usize, f64>, k: usize) -> Vec<usize> {
     kept
 }
 
+/// One parsed roster entry for a layer.
+#[derive(Clone, Debug, Default)]
+pub struct RosterEntry {
+    /// Explicit kept-expert list.
+    pub keep: Option<Vec<usize>>,
+    /// Per-layer scores (ranked by `keep_top`).
+    pub scores: Option<BTreeMap<usize, f64>>,
+    /// K for `scores` (falls back to the CLI `--keep-top` default).
+    pub keep_top: Option<usize>,
+    /// Keep every expert of this layer (explicit). 
+    pub keep_all: bool,
+}
+
+/// Layer index -> roster entry.
+pub type RosterMap = BTreeMap<u32, RosterEntry>;
+
+/// Parse a numeric JSON value as usize (integer-valued only).
+fn j_usize(v: &J) -> ForgeResult<usize> {
+    if let Some(u) = v.as_u64() {
+        return Ok(u as usize);
+    }
+    // floats like 2.0 are accepted only when integral
+    if let Some(x) = v.as_f64() {
+        if x.fract() == 0.0 && x >= 0.0 && x < (usize::MAX as f64) {
+            return Ok(x as usize);
+        }
+    }
+    Err(ForgeError::Usage(format!("roster value {} is not an integer", v.canonical())))
+}
+
+/// Parse a scores map out of a JSON value (object of numeric keys, or array).
+pub fn scores_from_value(v: &J) -> ForgeResult<BTreeMap<usize, f64>> {
+    let mut out: BTreeMap<usize, f64> = BTreeMap::new();
+    match v {
+        J::Obj(pairs) => {
+            for (k, val) in pairs {
+                let idx: usize = k.parse().map_err(|_| ForgeError::Usage(format!("scores key {k:?} is not an expert index")))?;
+                let s = val.as_f64().ok_or_else(|| ForgeError::Usage(format!("scores value for {k} is not numeric")))?;
+                if !s.is_finite() {
+                    return Err(ForgeError::Usage(format!("score for {k} is not finite")));
+                }
+                if out.insert(idx, s).is_some() {
+                    return Err(ForgeError::Usage(format!("duplicate score for expert {idx}")));
+                }
+            }
+        }
+        J::Arr(items) => {
+            for (i, val) in items.iter().enumerate() {
+                let s = val.as_f64().ok_or_else(|| ForgeError::Usage(format!("scores[{i}] is not numeric")))?;
+                if !s.is_finite() {
+                    return Err(ForgeError::Usage(format!("score for expert {i} is not finite")));
+                }
+                out.insert(i, s);
+            }
+        }
+        _ => return Err(ForgeError::Usage("scores must be a JSON object or array".into())),
+    }
+    if out.is_empty() {
+        return Err(ForgeError::Usage("scores are empty".into()));
+    }
+    Ok(out)
+}
+
+/// Parse a per-layer roster payload: path or inline JSON.
+///
+/// Accepted shapes (documented loudly in the README — the prune-demo's exact
+/// gap: L0-measured evidence must NOT be extrapolated uniformly):
+///
+/// * flat map: `{"0": [2,7], "1": {"scores": {...}, "keep_top": 3}, "2": {"keep_all": true}}`
+///   — array values are KEPT-INDEX LISTS (not score arrays); objects whose keys
+///   are all expert indices are score maps; objects with `keep` / `scores` /
+///   `keep_all` (+ optional `keep_top`, `note`) are tagged entries.
+/// * wrapped: `{"schema": "expert-forge-rosters/v1", "absent": "untouched|flat",
+///   "layers": {<flat map>}}`
+/// * layer keys accept `"0"` or `"blk.0"`.
+///
+/// Returns (map, optional absent-policy declared in the file).
+///
+/// ```
+/// use expert_forge::ops::{parse_rosters, AbsentPolicy};
+/// let (m, absent) = parse_rosters(r#"{"0": [1, 3], "blk.1": {"keep_all": true}, "2": {"scores": {"0": 0.4, "1": 0.9}, "keep_top": 1}}"#).unwrap();
+/// assert_eq!(m.get(&0).unwrap().keep.as_deref(), Some(&[1usize, 3][..])); // array = KEPT INDICES
+/// assert!(m.get(&1).unwrap().keep_all);
+/// assert_eq!(m.get(&2).unwrap().scores.as_ref().unwrap().len(), 2);
+/// assert!(absent.is_none()); // CLI default policy: absent layers untouched
+/// let (_m2, a2) = parse_rosters(r#"{"schema": "expert-forge-rosters/v1", "absent": "flat", "layers": {"0": [2]}}"#).unwrap();
+/// assert!(matches!(a2, Some(AbsentPolicy::Flat)));
+/// ```
+pub fn parse_rosters(src: &str) -> ForgeResult<(RosterMap, Option<AbsentPolicy>)> {
+    let text = if src.trim_start().starts_with('{') {
+        src.to_string()
+    } else {
+        fs::read_to_string(src).map_err(|e| ForgeError::Usage(format!("rosters file {src}: {e}")))?
+    };
+    let v = J::parse(&text).map_err(|e| ForgeError::Usage(format!("rosters JSON: {e}")))?;
+    let mut declared: Option<AbsentPolicy> = None;
+    let mapv = match &v {
+        J::Obj(pairs) if pairs.iter().any(|(k, _)| k == "layers") => {
+            for (k, val) in pairs {
+                match k.as_str() {
+                    "schema" => {
+                        let s = val.as_str().ok_or_else(|| ForgeError::Usage("rosters schema must be a string".into()))?;
+                        if !s.starts_with("expert-forge-rosters/") {
+                            return Err(ForgeError::Usage(format!("unknown rosters schema {s:?}")));
+                        }
+                    }
+                    "absent" => declared = Some(parse_absent(val.as_str().ok_or_else(|| ForgeError::Usage("absent must be a string".into()))?)?),
+                    "layers" => {}
+                    other => return Err(ForgeError::Usage(format!("rosters wrapper key {other:?} unknown (schema / absent / layers only)"))),
+                }
+            }
+            v.get("layers").expect("checked above")
+        }
+        J::Obj(_) => &v,
+        _ => return Err(ForgeError::Usage("rosters must be a JSON object (flat layer map or {layers: ...} wrapper)".into())),
+    };
+    let mut out: RosterMap = BTreeMap::new();
+    let pairs = match mapv {
+        J::Obj(p) => p,
+        _ => return Err(ForgeError::Usage("rosters layer map must be a JSON object".into())),
+    };
+    if pairs.is_empty() {
+        return Err(ForgeError::Usage("rosters are empty".into()));
+    }
+    for (k, val) in pairs {
+        let key = k.strip_prefix("blk.").unwrap_or(k);
+        let layer: u32 = key.parse().map_err(|_| ForgeError::Usage(format!("rosters key {k:?} is not a layer index (\"L\" or \"blk.L\")")))?;
+        if out.contains_key(&layer) {
+            return Err(ForgeError::Usage(format!("duplicate roster for layer {layer}")));
+        }
+        let entry = match val {
+            J::Arr(items) => {
+                let mut keep = Vec::with_capacity(items.len());
+                for it in items {
+                    keep.push(j_usize(it)?);
+                }
+                if keep.is_empty() {
+                    return Err(ForgeError::Usage(format!("rosters layer {layer}: empty keep list")));
+                }
+                RosterEntry { keep: Some(keep), ..Default::default() }
+            }
+            J::Obj(inner) => {
+                let tagged = inner.iter().any(|(ik, _)| matches!(ik.as_str(), "keep" | "scores" | "keep_all" | "keep_top" | "note"));
+                if tagged {
+                    let mut e = RosterEntry::default();
+                    for (ik, iv) in inner {
+                        match ik.as_str() {
+                            "keep" => {
+                                let items = match iv {
+                                    J::Arr(a) => a,
+                                    _ => return Err(ForgeError::Usage(format!("rosters layer {layer}: keep must be an array"))),
+                                };
+                                let mut keep = Vec::with_capacity(items.len());
+                                for it in items {
+                                    keep.push(j_usize(it)?);
+                                }
+                                e.keep = Some(keep);
+                            }
+                            "scores" => e.scores = Some(scores_from_value(iv)?),
+                            "keep_top" => e.keep_top = Some(j_usize(iv)?),
+                            "keep_all" => e.keep_all = matches!(iv, J::Bool(true)),
+                            "note" => {}
+                            other => return Err(ForgeError::Usage(format!("rosters layer {layer}: entry key {other:?} unknown (keep / scores / keep_top / keep_all / note)"))),
+                        }
+                    }
+                    if e.keep.is_some() && e.scores.is_some() {
+                        return Err(ForgeError::Usage(format!("rosters layer {layer}: give either keep or scores, not both")));
+                    }
+                    e
+                } else {
+                    RosterEntry { scores: Some(scores_from_value(val)?), ..Default::default() }
+                }
+            }
+            other => return Err(ForgeError::Usage(format!("rosters layer {layer}: value {} must be a keep array or entry object", other.canonical()))),
+        };
+        out.insert(layer, entry);
+    }
+    Ok((out, declared))
+}
+
+/// Parse the absent-layer policy string.
+pub fn parse_absent(s: &str) -> ForgeResult<AbsentPolicy> {
+    match s {
+        "untouched" => Ok(AbsentPolicy::Untouched),
+        "flat" => Ok(AbsentPolicy::Flat),
+        other => Err(ForgeError::Usage(format!("absent policy {other:?} unknown (untouched | flat)"))),
+    }
+}
+
+/// Parse a `--bytes` value: `@path` reads the file; anything else is hex
+/// (optional `0x` prefix, whitespace tolerated).
+pub fn parse_bytes_arg(src: &str) -> ForgeResult<Vec<u8>> {
+    if let Some(p) = src.strip_prefix('@') {
+        let b = fs::read(p).map_err(|e| ForgeError::Usage(format!("bytes file {p}: {e}")))?;
+        if b.is_empty() {
+            return Err(ForgeError::Usage("bytes file is empty".into()));
+        }
+        return Ok(b);
+    }
+    let hex: String = src.trim().trim_start_matches("0x").chars().filter(|c| !c.is_whitespace()).collect();
+    if hex.is_empty() || hex.len() % 2 != 0 {
+        return Err(ForgeError::Usage("--bytes must be @FILE or an even-length hex string".into()));
+    }
+    (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| ForgeError::Usage(format!("--bytes: non-hex pair {:?}", &hex[i * 2..i * 2 + 2]))))
+        .collect()
+}
+
+/// Default MODIFY journal path: `<gguf>.expert-forge.journal.jsonl`.
+pub fn default_journal_path(gguf: &Path) -> PathBuf {
+    let mut s = gguf.as_os_str().to_os_string();
+    s.push(".expert-forge.journal.jsonl");
+    PathBuf::from(s)
+}
+
+/// Journal/backup layout for `modify` given optional `--journal`/`--backup`.
+pub fn modify_journal_path(gguf: &Path, journal: Option<&Path>, backup: Option<&Path>) -> ForgeResult<PathBuf> {
+    if let Some(j) = journal {
+        return Ok(j.to_path_buf());
+    }
+    let stem = gguf.file_stem().ok_or_else(|| ForgeError::Usage("cannot derive journal name from input path".into()))?;
+    match backup {
+        Some(dir) => {
+            fs::create_dir_all(dir).map_err(|e| ForgeError::Usage(format!("backup dir {}: {e}", dir.display())))?;
+            let mut p = dir.to_path_buf();
+            p.push(format!("{}.expert-forge.journal.jsonl", stem.to_string_lossy()));
+            Ok(p)
+        }
+        None => Ok(default_journal_path(gguf)),
+    }
+}
+
+/// MODIFY: single-tensor byte edit through the gguf-mmap FILE journal — the
+/// on-disk sibling of experiment #13's live `/proc` patches (same PatchRecord
+/// schema family, `target: "file"`, so tapes and undo tooling compose).
+///
+/// Records sha256 before/after, keeps a backup file, and re-reads the region
+/// to confirm the patch landed before returning. `undo_file` restores
+/// byte-identically (verified per record by digest).
+pub fn modify_file(
+    gguf: &Path,
+    tensor: &str,
+    offset: u64,
+    bytes: &[u8],
+    journal_path: &Path,
+    whole_sha: bool,
+) -> ForgeResult<OpOutcome> {
+    if bytes.is_empty() {
+        return Err(ForgeError::Usage("modify needs non-empty --bytes".into()));
+    }
+    let (before_sha, size) = if whole_sha { sha256_file(gguf)? } else { (String::new(), fs::metadata(gguf).map_err(ForgeError::Io)?.len()) };
+    let g = GgufFile::open_rw(gguf).map_err(|e| ForgeError::Usage(format!("{}: {e} (modify needs a writable file)", gguf.display())))?;
+    let t = g.tensor(tensor).ok_or_else(|| ForgeError::Usage(format!("tensor {tensor:?} not found in {}", gguf.display())))?.clone();
+    let tlen = t.byte_len().ok_or_else(|| ForgeError::Usage(format!("{tensor}: unknown dtype code {}", t.dtype.code)))?;
+    if offset.checked_add(bytes.len() as u64).map(|e| e > tlen).unwrap_or(true) {
+        return Err(ForgeError::Usage(format!("{tensor}: patch {len} bytes at offset {offset} exceeds tensor length {tlen}", len = bytes.len())));
+    }
+    if let Some(p) = journal_path.parent() {
+        if !p.as_os_str().is_empty() {
+            fs::create_dir_all(p).map_err(|e| ForgeError::Usage(format!("journal dir {}: {e}", p.display())))?;
+        }
+    }
+    let mut journal = Journal::open(journal_path)?;
+    let rec = journal.patch(&g, &t, offset, bytes)?;
+    if journal.verify(&g)? != 0 {
+        return Err(ForgeError::Gate("post-patch verify: bytes do not match the journal's after-digest".into()));
+    }
+    let warns = g.validate()?;
+    if !warns.is_empty() {
+        return Err(ForgeError::Gate(format!("post-patch validate warnings: {warns:?}")));
+    }
+    let records: Vec<J> = journal.records().iter().map(record_json).collect();
+    let (after_sha, out_size) = if whole_sha { sha256_file(gguf)? } else { (String::new(), size) };
+
+    let selection = J::obj(vec![
+        ("tensor", J::Str(tensor.to_string())),
+        ("offset_in_tensor", J::num_u(offset)),
+        ("len", J::num_u(bytes.len() as u64)),
+        ("sha256_before", J::Str(rec.sha256_before.clone())),
+        ("sha256_after", J::Str(rec.sha256_after.clone())),
+        ("abs_file_offset", J::num_u(rec.file_offset)),
+    ]);
+    let journalv = J::obj(vec![
+        ("method", J::Str("file-journal".into())),
+        ("reason", J::Str("single-tensor byte edit rides gguf-mmap 0.3's witnessed file journal (PatchRecord schema family: sha256 before/after + backup + undo); the tensor table and container structure are untouched".into())),
+        ("journal_path", J::Str(journal_path.display().to_string())),
+        ("backup_dir", J::Str(format!("{}.d", journal_path.display()))),
+        ("records", J::Arr(records)),
+        ("undo", J::Str(format!("expert-forge undo {} --file {}", journal_path.display(), gguf.display()))),
+    ]);
+    let mut out_pairs: Vec<(String, J)> = vec![
+        ("path".to_string(), J::Str(gguf.display().to_string())),
+        ("size_bytes".to_string(), J::num_u(out_size)),
+        ("in_place".to_string(), J::Bool(true)),
+        ("verified".to_string(), J::Bool(true)),
+    ];
+    if whole_sha {
+        out_pairs.push(("sha256_before".to_string(), J::Str(before_sha.clone())));
+        out_pairs.push(("sha256".to_string(), J::Str(after_sha)));
+    } else {
+        out_pairs.push(("sha256".to_string(), J::Null));
+        out_pairs.push(("sha256_note".to_string(), J::Str("whole-file sha256 not computed (pass --sha; region digests are in the journal records)".into())));
+    }
+    let inputs = vec![J::obj(vec![
+        ("path", J::Str(gguf.display().to_string())),
+        ("role", J::Str("target".into())),
+        ("size_bytes", J::num_u(size)),
+        ("sha256", if whole_sha { J::Str(before_sha) } else { J::Null }),
+        ("architecture", g.architecture().map(|s| J::Str(s.to_string())).unwrap_or(J::Null)),
+        ("tensor_count", expert_axis_meta(g.tensor_count() as u64)),
+    ])];
+    let honesty = vec![
+        "MODIFY edits bytes IN PLACE (the input file changes; there is no separate output) — undo restores byte-identically via the journal".into(),
+        "journal records share gguf-mmap's PatchRecord schema (target: file), so #13-style tapes and this file's journal are the same family".into(),
+        format!("tensor table untouched: dims/dtype/offsets unchanged, only {} bytes of tensor {tensor} at offset {offset} moved", bytes.len()),
+    ];
+    let mut honesty = honesty;
+    if !whole_sha {
+        honesty.push("--sha was not passed: the report carries region digests only, not a whole-file before/after".into());
+    }
+    Ok(OpOutcome { op: "modify", inputs, selection, output: J::Obj(out_pairs), journal: journalv, honesty })
+}
+
+/// UNDO: replay a file journal backwards. Restores every `target: "file"`
+/// record newest-first, verifying each restore by digest; `live`-target
+/// records (the #13 /proc family) are counted and skipped (their process is
+/// gone). Tamper BEFORE undo is detected and reported: `verify` counts the
+/// regions whose current bytes match neither expectation cleanly — undo still
+/// restores the ORIGINAL bytes from the backups (digest-checked), so an
+/// outside edit between patch and undo cannot corrupt the restore.
+pub fn undo_file(journal_path: &Path, gguf: &Path, whole_sha: bool) -> ForgeResult<OpOutcome> {
+    if !journal_path.exists() {
+        return Err(ForgeError::Usage(format!("no journal at {} (undo never creates one)", journal_path.display())));
+    }
+    let recs_probe = Journal::open(journal_path)?;
+    let records = recs_probe.records();
+    if records.iter().filter(|r| r.target == "file").count() == 0 {
+        return Err(ForgeError::Usage(format!("journal {} has no file-target records to undo", journal_path.display())));
+    }
+    let (before_sha, size) = if whole_sha { sha256_file(gguf)? } else { (String::new(), fs::metadata(gguf).map_err(ForgeError::Io)?.len()) };
+    let g = GgufFile::open_rw(gguf)?;
+    let journal = Journal::open(journal_path)?;
+    let tampered = journal.verify(&g)?;
+    let undone = journal.undo_all(&g)?;
+    let still_after = journal.verify(&g)?;
+    let warns = g.validate()?;
+    if !warns.is_empty() {
+        return Err(ForgeError::Gate(format!("post-undo validate warnings: {warns:?}")));
+    }
+    let restored: Vec<J> = journal
+        .records()
+        .iter()
+        .rev()
+        .filter(|r| r.target == "file")
+        .map(|r| {
+            let cur = g.read_bytes(r.file_offset, r.len).map(From::from);
+            let got = cur.map(|b: Vec<u8>| gguf_mmap::sha256_hex(&b)).unwrap_or_default();
+            J::obj(vec![
+                ("tensor", J::Str(r.tensor.clone())),
+                ("file_offset", J::num_u(r.file_offset)),
+                ("len", J::num_u(r.len as u64)),
+                ("sha256_before", J::Str(r.sha256_before.clone())),
+                ("restored_sha256", J::Str(got.clone())),
+                ("byte_identity", J::Bool(got == r.sha256_before)),
+            ])
+        })
+        .collect();
+    let (after_sha, out_size) = if whole_sha { sha256_file(gguf)? } else { (String::new(), size) };
+    let mut out_pairs: Vec<(String, J)> = vec![
+        ("path".to_string(), J::Str(gguf.display().to_string())),
+        ("size_bytes".to_string(), J::num_u(out_size)),
+        ("in_place".to_string(), J::Bool(true)),
+        ("verified".to_string(), J::Bool(true)),
+    ];
+    if whole_sha {
+        out_pairs.push(("sha256_before_undo".to_string(), J::Str(before_sha.clone())));
+        out_pairs.push(("sha256".to_string(), J::Str(after_sha)));
+    } else {
+        out_pairs.push(("sha256".to_string(), J::Null));
+    }
+    let selection = J::obj(vec![
+        ("journal", J::Str(journal_path.display().to_string())),
+        ("records_total", J::num_u(records.len() as u64)),
+        ("records_undone", J::num_u(undone as u64)),
+        ("records_skipped_live", J::num_u((records.len() - undone) as u64)),
+        ("tamper_mismatched_before_undo", J::num_u(tampered as u64)),
+        ("still_matching_after_digests", J::num_u(still_after as u64)),
+    ]);
+    let journalv = J::obj(vec![
+        ("method", J::Str("file-journal-undo".into())),
+        ("reason", J::Str("gguf-mmap undo_all restores each backup newest-first and verifies the restore against sha256_before; tampered live bytes cannot poison the restore because backups carry the originals".into())),
+        ("journal_path", J::Str(journal_path.display().to_string())),
+        ("restored", J::Arr(restored)),
+    ]);
+    let inputs = vec![J::obj(vec![
+        ("path", J::Str(gguf.display().to_string())),
+        ("role", J::Str("target (undo)".into())),
+        ("size_bytes", J::num_u(size)),
+        ("sha256", if whole_sha { J::Str(before_sha) } else { J::Null }),
+    ])];
+    let mut honesty = vec![
+        format!("undo restored {undone} record(s); {tampered} region(s) did NOT match their journal after-digest before undo (outside edits or a previous undo) — flagged, and the restore used the digest-verified backups regardless"),
+        "live-target records in the same journal are audit-only (the process is gone); they stay recorded, never replayed".into(),
+    ];
+    if !whole_sha {
+        honesty.push("--sha was not passed: per-region byte-identity is asserted in journal.restored, whole-file identity is not".into());
+    }
+    honesty.extend(base_honesty().into_iter().take(1));
+    Ok(OpOutcome { op: "undo", inputs, selection, output: J::Obj(out_pairs), journal: journalv, honesty })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,5 +1505,79 @@ mod tests {
         assert_eq!(expert_name("blk.3.ffn_down_exps.0.weight", 7).unwrap(), "blk.3.ffn_down_exps.7.weight");
         assert_eq!(expert_name("blk.0.ffn_gate.12.weight", 0).unwrap(), "blk.0.ffn_gate.0.weight");
         assert!(expert_name("blk.0.ffn_gate_inp.weight", 1).is_err());
+    }
+
+    #[test]
+    fn parse_bytes_arg_hex_and_file() {
+        assert_eq!(parse_bytes_arg("0xdeadBEEF").unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(parse_bytes_arg("00 ff\n1a").unwrap(), vec![0x00, 0xff, 0x1a]);
+        assert!(parse_bytes_arg("xyz").is_err());
+        assert!(parse_bytes_arg("abc").is_err()); // odd length
+        assert!(parse_bytes_arg("").is_err());
+        let p = std::env::temp_dir().join(format!("expert-forge-bytes-{}.bin", std::process::id()));
+        fs::write(&p, [1u8, 2, 3]).unwrap();
+        assert_eq!(parse_bytes_arg(&format!("@{}", p.display())).unwrap(), vec![1, 2, 3]);
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn rosters_parse_all_shapes() {
+        // array = keep list; scores-map object; tagged entry; wrapped form
+        let (m, absent) = parse_rosters(r#"{"0": [2, 0], "1": {"2": 0.5, "0": 0.1}, "blk.2": {"keep": [1], "note": "x"}, "3": {"keep_all": true}}"#).unwrap();
+        assert_eq!(m.get(&0).unwrap().keep, Some(vec![2, 0]));
+        assert_eq!(m.get(&1).unwrap().scores.as_ref().unwrap().len(), 2);
+        assert_eq!(m.get(&2).unwrap().keep, Some(vec![1]));
+        assert!(m.get(&3).unwrap().keep_all);
+        assert!(absent.is_none());
+        let (m2, absent2) = parse_rosters(r#"{"schema": "expert-forge-rosters/v1", "absent": "flat", "layers": {"0": [1]}}"#).unwrap();
+        assert_eq!(m2.get(&0).unwrap().keep, Some(vec![1]));
+        assert!(matches!(absent2, Some(AbsentPolicy::Flat)));
+        assert!(parse_rosters("{\"schema\": \"weird/v9\", \"layers\": {\"0\": [1]}}").is_err());
+        assert!(parse_rosters("{}").is_err());
+        assert!(parse_rosters(r#"{"0": {"keep": [1], "scores": {"0": 1}}}"#).is_err()); // both
+        assert!(parse_rosters(r#"{"0": {"bogus": 1}}"#).is_err()); // unknown tagged key
+        assert!(parse_rosters(r#"{"x": [1]}"#).is_err()); // bad layer key
+        assert!(parse_rosters(r#"{"0": 4}"#).is_err()); // bare number not accepted — no guessing
+    }
+
+    #[test]
+    fn roster_plans_origins_and_policies() {
+        let mut c = Census {
+            architecture: None,
+            tensor_count: 0,
+            alignment: 32,
+            file_size: 0,
+            expert_count_meta: vec![],
+            expert_used_meta: vec![],
+            layers: vec![
+                crate::scan::LayerCensus { layer: 0, pattern: Pattern::Packed3D, n_experts: Some(4), roles: Default::default(), anomalies: vec![] },
+                crate::scan::LayerCensus { layer: 1, pattern: Pattern::Packed3D, n_experts: Some(4), roles: Default::default(), anomalies: vec![] },
+                crate::scan::LayerCensus { layer: 2, pattern: Pattern::Packed3D, n_experts: Some(4), roles: Default::default(), anomalies: vec![] },
+            ],
+            mismatches: vec![],
+            non_moe_tensors: 0,
+            expert_bytes_total: None,
+        };
+        let (m, _a) = parse_rosters(r#"{"0": [2], "1": {"scores": {"0": 0.1, "1": 0.9, "2": 0.5, "3": 0.2}, "keep_top": 2}}"#).unwrap();
+        let plans = build_roster_plans(&c, &m, AbsentPolicy::Untouched, None, None).unwrap();
+        assert_eq!(plans[0].keep, vec![2]);
+        assert_eq!(plans[1].keep, vec![1, 2]);
+        assert_eq!(plans[2].keep, vec![0, 1, 2, 3]);
+        assert_eq!(plans[2].origin, "untouched");
+        // absent=flat needs scores+top and fills the rest
+        let scores: BTreeMap<usize, f64> = [(0, 0.1), (1, 0.9), (2, 0.5), (3, 0.2)].into_iter().collect();
+        let plans2 = build_roster_plans(&c, &m, AbsentPolicy::Flat, Some((&scores, 3)), None).unwrap();
+        assert_eq!(plans2[2].keep, vec![1, 2, 3]);
+        assert_eq!(plans2[2].origin, "flat");
+        assert_eq!(plans2[0].origin, "roster");
+        // scores entry without any keep_top -> usage error
+        let (m3, _a3) = parse_rosters(r#"{"0": {"scores": {"0": 1, "1": 2, "2": 3, "3": 4}}}"#).unwrap();
+        assert!(build_roster_plans(&c, &m3, AbsentPolicy::Untouched, None, None).is_err());
+        assert_eq!(build_roster_plans(&c, &m3, AbsentPolicy::Untouched, None, Some(2)).unwrap()[0].keep, vec![2, 3]);
+        // out of range expert in a roster -> error
+        let (m4, _a4) = parse_rosters(r#"{"0": [9]}"#).unwrap();
+        assert!(build_roster_plans(&c, &m4, AbsentPolicy::Untouched, None, None).is_err());
+        c.layers[0].n_experts = None;
+        assert!(build_roster_plans(&c, &m, AbsentPolicy::Untouched, None, None).is_err());
     }
 }

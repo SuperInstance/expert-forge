@@ -309,9 +309,20 @@ fn t07_prune_scores_file_and_inline_and_errors() {
     let out2 = d.join("top2b.gguf");
     let r2 = ef(&d, &["prune", &f.to_string_lossy(), "--keep-top", "2", "--scores", r#"{"0":0.4,"1":0.9,"2":0.5,"3":0.1}"#, "-o", &out2.to_string_lossy(), "--json"], &[]);
     assert_eq!(r2.code, 0, "{}", r2.err);
-    let (h1, _) = expert_forge::ops::sha256_file(&out).unwrap();
-    let (h2, _) = expert_forge::ops::sha256_file(&out2).unwrap();
-    assert_eq!(h1, h2, "file and inline scores must produce identical output");
+    // content identity, not whole-file sha: the provenance metadata embeds a
+    // wall-clock second (`expert-forge.timestamp_utc`), so byte equality of two
+    // runs straddling a second boundary would flake for a reason that is not
+    // the scores parser's contract. Compare tensor tables + bytes + the keys
+    // the op owns.
+    let (a, b) = (GgufFile::open(&out).unwrap(), GgufFile::open(&out2).unwrap());
+    assert_eq!(a.tensor_count(), b.tensor_count());
+    for (ta, tb) in a.tensors().iter().zip(b.tensors()) {
+        assert_eq!(ta.name, tb.name);
+        assert_eq!(ta.dims, tb.dims);
+        assert_eq!(a.read_tensor_bytes(ta).unwrap(), b.read_tensor_bytes(tb).unwrap(), "file/inline score paths must land identical tensors: {}", ta.name);
+    }
+    assert_eq!(a.get("expert-forge.surgery").unwrap().as_str(), b.get("expert-forge.surgery").unwrap().as_str());
+    assert_eq!(a.get("qwen3vlmoe.expert_count").unwrap().as_u64(), b.get("qwen3vlmoe.expert_count").unwrap().as_u64());
     // missing coverage -> exit 2
     let out3 = d.join("bad.gguf");
     let r3 = ef(&d, &["prune", &f.to_string_lossy(), "--keep-top", "2", "--scores", r#"{"0":0.5}"#, "-o", &out3.to_string_lossy()], &[]);
@@ -631,3 +642,258 @@ fn t17_spot_digest_corruption_visible_in_manifest() {
     };
     assert_eq!(man.get("spot_checked").unwrap().as_u64(), Some(rows as u64));
 }
+
+#[test]
+fn t18_roster_prune_per_layer_mixed() {
+    let d = tmpdir("roster");
+    let f = packed_fixture(&d, "p.gguf", "qwen3vlmoe", 3, 4, 0);
+    let rosters = d.join("rosters.json");
+    std::fs::write(&rosters, r#"{"schema": "expert-forge-rosters/v1", "absent": "untouched", "layers": {"0": {"keep": [1, 3]}, "1": {"keep": [0, 2, 3]}}}"#).unwrap();
+    let out = d.join("mixed.gguf");
+    let r = ef(&d, &["prune", &f.to_string_lossy(), "--rosters", &rosters.to_string_lossy(), "-o", &out.to_string_lossy(), "--json"], &[]);
+    assert_eq!(r.code, 0, "{}\n{}", r.out, r.err);
+    let g = GgufFile::open(&out).unwrap();
+    // different kept counts per layer
+    assert_eq!(g.tensor("blk.0.ffn_gate_exps.weight").unwrap().dims, vec![8, 4, 2]);
+    assert_eq!(g.tensor("blk.1.ffn_gate_exps.weight").unwrap().dims, vec![8, 4, 3]);
+    assert_eq!(g.tensor("blk.2.ffn_gate_exps.weight").unwrap().dims, vec![8, 4, 4]);
+    assert_eq!(g.tensor("blk.0.ffn_gate_inp.weight").unwrap().dims, vec![8, 2]);
+    assert_eq!(g.tensor("blk.1.ffn_gate_inp.weight").unwrap().dims, vec![8, 3]);
+    // roster bytes land in kept order: layer 0 keeps experts 1,3
+    let want0: Vec<u8> = [1usize, 3].iter().flat_map(|e| expert_bytes(0, 0, *e as u64, 128)).collect();
+    assert_eq!(g.read_tensor_bytes(g.tensor("blk.0.ffn_gate_exps.weight").unwrap()).unwrap(), want0);
+    // untouched layer is byte-exact source
+    let g0 = GgufFile::open(&f).unwrap();
+    assert_eq!(g.read_tensor_bytes(g.tensor("blk.2.ffn_gate_exps.weight").unwrap()).unwrap(), g0.read_tensor_bytes(g0.tensor("blk.2.ffn_gate_exps.weight").unwrap()).unwrap());
+    // mixed counts: expert_count metadata REMOVED, never left lying
+    assert!(g.get("qwen3vlmoe.expert_count").is_none(), "mixed roster must remove the scalar expert_count");
+    let j = json_of(&first_json_obj(&r.out));
+    let sel = j.get("selection").unwrap();
+    assert!(matches!(sel.get("kept_counts_mixed").unwrap(), J::Bool(true)));
+    assert_eq!(sel.get("kept_count").unwrap(), &J::Null);
+    let per = match sel.get("per_layer").unwrap() { J::Arr(a) => a.clone(), _ => panic!() };
+    assert_eq!(per.len(), 3);
+    assert_eq!(per[0].get("origin").unwrap().as_str(), Some("roster"));
+    assert_eq!(per[2].get("origin").unwrap().as_str(), Some("untouched"));
+    assert_eq!(per[2].get("key").unwrap().as_str(), Some("blk.2"));
+    let honesty = j.get("honesty").unwrap();
+    assert!(honesty.canonical().contains("expert_count metadata was REMOVED"), "mixed-count warning must be loud");
+    assert!(honesty.canonical().contains("untouched"));
+}
+
+#[test]
+fn t19_roster_scores_and_absent_flat_and_errors() {
+    let d = tmpdir("roster2");
+    let f = packed_fixture(&d, "p.gguf", "qwen3vlmoe", 2, 4, 0);
+    // scores-entry form: layer 0 scores + per-entry keep_top; layer 1 absent -> flat
+    let out = d.join("a.gguf");
+    let rs = r#"{"0": {"scores": {"0": 0.1, "1": 0.9, "2": 0.5, "3": 0.2}, "keep_top": 2}, "blk.1": [0, 3]}"#;
+    let r = ef(&d, &["prune", &f.to_string_lossy(), "--rosters", rs, "-o", &out.to_string_lossy(), "--json"], &[]);
+    assert_eq!(r.code, 0, "{}\n{}", r.out, r.err);
+    let g = GgufFile::open(&out).unwrap();
+    let want0: Vec<u8> = [1usize, 2].iter().flat_map(|e| expert_bytes(0, 0, *e as u64, 128)).collect();
+    assert_eq!(g.read_tensor_bytes(g.tensor("blk.0.ffn_gate_exps.weight").unwrap()).unwrap(), want0, "top-2 by score, ascending renumber");
+    let want1: Vec<u8> = [0usize, 3].iter().flat_map(|e| expert_bytes(0, 1, *e as u64, 128)).collect();
+    assert_eq!(g.read_tensor_bytes(g.tensor("blk.1.ffn_gate_exps.weight").unwrap()).unwrap(), want1);
+    assert_eq!(g.get("qwen3vlmoe.expert_count").unwrap().as_u64(), Some(2), "uniform counts still rewrite metadata");
+    // absent=flat needs scores + keep-top
+    let out2 = d.join("b.gguf");
+    let r2 = ef(&d, &["prune", &f.to_string_lossy(), "--rosters", r#"{"0": [2]}"#, "--absent", "flat", "--scores", r#"{"0":0.1,"1":0.9,"2":0.5,"3":0.2}"#, "--keep-top", "3", "-o", &out2.to_string_lossy(), "--json"], &[]);
+    assert_eq!(r2.code, 0, "{}\n{}", r2.out, r2.err);
+    let j2 = json_of(&first_json_obj(&r2.out));
+    let per = match j2.get("selection").unwrap().get("per_layer").unwrap() { J::Arr(a) => a.clone(), _ => panic!() };
+    assert_eq!(per[1].get("origin").unwrap().as_str(), Some("flat"));
+    // errors: unknown layer, both keep+scores, bare number
+    let r3 = ef(&d, &["prune", &f.to_string_lossy(), "--rosters", r#"{"9": [0]}"#, "-o", &d.join("no1.gguf").to_string_lossy()], &[]);
+    assert_eq!(r3.code, 2);
+    assert!(r3.err.contains("unknown layer"), "{}", r3.err);
+    let r4 = ef(&d, &["prune", &f.to_string_lossy(), "--rosters", r#"{"0": {"scores": {"0": 1, "1": 2, "2": 3, "3": 4}}}"#, "-o", &d.join("no2.gguf").to_string_lossy()], &[]);
+    assert_eq!(r4.code, 2);
+    assert!(r4.err.contains("keep_top"), "{}", r4.err);
+    let r5 = ef(&d, &["extract", &f.to_string_lossy(), "--layer", "7", "--expert", "0", "-o", &d.join("no3.gguf").to_string_lossy()], &[]);
+    assert_eq!(r5.code, 2);
+    assert!(r5.err.contains("not found in file"), "{}", r5.err);
+}
+
+#[test]
+fn t20_extract_layer_targeted() {
+    let d = tmpdir("exlayer");
+    let f = packed_fixture(&d, "p.gguf", "qwen3vlmoe", 3, 4, 0);
+    let out = d.join("l1.gguf");
+    let r = ef(&d, &["extract", &f.to_string_lossy(), "--layer", "1", "--expert", "0,2", "-o", &out.to_string_lossy(), "--json", "--spot-all"], &[]);
+    assert_eq!(r.code, 0, "{}\n{}", r.out, r.err);
+    let g = GgufFile::open(&out).unwrap();
+    assert_eq!(g.tensor("blk.1.ffn_gate_exps.weight").unwrap().dims, vec![8, 4, 2]);
+    assert_eq!(g.tensor("blk.0.ffn_gate_exps.weight").unwrap().dims, vec![8, 4, 4]);
+    assert_eq!(g.tensor("blk.2.ffn_gate_exps.weight").unwrap().dims, vec![8, 4, 4]);
+    let want: Vec<u8> = [0usize, 2].iter().flat_map(|e| expert_bytes(0, 1, *e as u64, 128)).collect();
+    assert_eq!(g.read_tensor_bytes(g.tensor("blk.1.ffn_gate_exps.weight").unwrap()).unwrap(), want);
+    let j = json_of(&first_json_obj(&r.out));
+    assert_eq!(j.get("selection").unwrap().get("target_layer").unwrap().as_u64(), Some(1));
+    // untouched non-target layers keep their metadata-consistent size -> expert_count removed (mixed 4/2/4)
+    assert!(g.get("qwen3vlmoe.expert_count").is_none());
+}
+
+#[test]
+fn t21_modify_journal_undo_tamper() {
+    let d = tmpdir("mod");
+    let f = packed_fixture(&d, "p.gguf", "qwen3vlmoe", 1, 4, 0);
+    let work = d.join("work.gguf");
+    std::fs::copy(&f, &work).unwrap();
+    let backups = d.join("backups");
+    let (orig_sha, _) = expert_forge::ops::sha256_file(&work).unwrap();
+    let patch = vec![0xABu8; 8];
+    let hex: String = patch.iter().map(|b| format!("{b:02x}")).collect();
+    let r = ef(&d, &["modify", &work.to_string_lossy(), "--tensor", "blk.0.ffn_gate_exps.weight", "--offset", "16", "--bytes", &hex, "--backup", &backups.to_string_lossy(), "--sha"], &[]);
+    assert_eq!(r.code, 0, "{}\n{}", r.out, r.err);
+    // journal + backup landed under the --backup dir
+    let jl = backups.join("work.expert-forge.journal.jsonl");
+    assert!(jl.exists(), "journal at {}", jl.display());
+    let jline = std::fs::read_to_string(&jl).unwrap();
+    assert!(jline.contains("\"sha256_before\"") && jline.contains("\"target\":\"file\""), "PatchRecord family: {jline}");
+    assert!(backups.join("work.expert-forge.journal.jsonl.d").exists(), "backup dir");
+    // report evidence
+    let rp = PathBuf::from(format!("{}.expert-forge.json", jl.display()));
+    let rep = json_of(&std::fs::read_to_string(&rp).unwrap());
+    assert_eq!(rep.get("schema").unwrap().as_str(), Some("expert-forge/v1"));
+    assert_eq!(rep.get("journal").unwrap().get("method").unwrap().as_str(), Some("file-journal"));
+    let rec = match rep.get("journal").unwrap().get("records").unwrap() { J::Arr(a) => a[0].clone(), _ => panic!() };
+    assert_eq!(rec.get("sha256_after").unwrap().as_str(), Some(expert_forge::gguf_mmap::sha256_hex(&patch).as_str()));
+    assert_eq!(rep.get("output").unwrap().get("sha256_before").unwrap().as_str(), Some(orig_sha.as_str()));
+    let (now_sha, _) = expert_forge::ops::sha256_file(&work).unwrap();
+    assert_ne!(now_sha, orig_sha, "patch must change the file");
+    // TAMPER: outside edit of the patched region AFTER the backup exists
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let g = GgufFile::open(&work).unwrap();
+        let t = g.tensor("blk.0.ffn_gate_exps.weight").unwrap().clone();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&work).unwrap();
+        file.seek(SeekFrom::Start(g.data_start() + t.offset + 16)).unwrap();
+        file.write_all(&[0x5Au8; 8]).unwrap();
+    }
+    let r2 = ef(&d, &["undo", &jl.to_string_lossy(), "--file", &work.to_string_lossy(), "--sha", "--json"], &[]);
+    assert_eq!(r2.code, 0, "{}\n{}", r2.out, r2.err);
+    let j2 = json_of(&first_json_obj(&r2.out));
+    assert_eq!(j2.get("journal").unwrap().get("method").unwrap().as_str(), Some("file-journal-undo"));
+    assert_eq!(j2.get("selection").unwrap().get("tamper_mismatched_before_undo").unwrap().as_u64(), Some(1), "tamper must be flagged");
+    assert_eq!(j2.get("selection").unwrap().get("records_undone").unwrap().as_u64(), Some(1));
+    let restored = match j2.get("journal").unwrap().get("restored").unwrap() { J::Arr(a) => a[0].clone(), _ => panic!() };
+    assert!(matches!(restored.get("byte_identity").unwrap(), J::Bool(true)));
+    let (final_sha, _) = expert_forge::ops::sha256_file(&work).unwrap();
+    assert_eq!(final_sha, orig_sha, "undo after tamper must restore the ORIGINAL byte-for-byte");
+    assert!(r2.err.contains("RESULT status=ok op=undo"), "{}", r2.err);
+    // undo with no file-target records -> usage error, journal untouched
+    let empty = d.join("empty.journal.jsonl");
+    std::fs::write(&empty, "").unwrap();
+    let r3 = ef(&d, &["undo", &empty.to_string_lossy(), "--file", &work.to_string_lossy()], &[]);
+    assert_eq!(r3.code, 2);
+    assert!(r3.err.contains("no file-target records"), "{}", r3.err);
+    let r4 = ef(&d, &["undo", &d.join("ghost.jsonl").to_string_lossy(), "--file", &work.to_string_lossy()], &[]);
+    assert_eq!(r4.code, 2);
+    assert!(!d.join("ghost.jsonl").exists(), "undo never fabricates a journal");
+}
+
+#[test]
+fn t22_glue_streamed_journal_and_stage_bytes() {
+    let d = tmpdir("glstream");
+    let base = packed_fixture(&d, "base.gguf", "qwen3vlmoe", 2, 4, 0);
+    let donor = packed_fixture(&d, "donor.gguf", "qwen3vlmoe", 2, 4, 100);
+    let out = d.join("g.gguf");
+    let r = ef(&d, &["glue", &base.to_string_lossy(), &donor.to_string_lossy(), "--expert", "1", "-o", &out.to_string_lossy(), "--json"], &[]);
+    assert_eq!(r.code, 0, "{}\n{}", r.out, r.err);
+    let j = json_of(&first_json_obj(&r.out));
+    let jj = j.get("journal").unwrap();
+    assert_eq!(jj.get("method").unwrap().as_str(), Some("repack"));
+    assert_eq!(j.get("selection").unwrap().get("staging").unwrap().as_str(), Some("streamed"));
+    let pj = jj.get("patch_journal").expect("streamed glue must journal its slices");
+    let jpath = PathBuf::from(pj.get("path").unwrap().as_str().unwrap());
+    assert!(jpath.exists());
+    let recs = match pj.get("records").unwrap() { J::Arr(a) => a.clone(), _ => panic!() };
+    assert_eq!(recs.len(), 6);
+    // streamed: repack digest is pre-patch, output digest is post-patch — they must differ
+    let pre = jj.get("gguf_repack").unwrap().get("output_sha256").unwrap().as_str().unwrap().to_string();
+    let post = j.get("output").unwrap().get("sha256").unwrap().as_str().unwrap().to_string();
+    assert_ne!(pre, post, "gate covers pre-patch; final sha recomputed after patches");
+    let g = GgufFile::open(&out).unwrap();
+    let gate = g.read_tensor_bytes(g.tensor("blk.0.ffn_gate_exps.weight").unwrap()).unwrap();
+    let want: Vec<u8> = [0u64, 1, 2, 3].iter().flat_map(|e| if *e == 1 { expert_bytes(100, 0, 1, 128) } else { expert_bytes(0, 0, *e, 128) }).collect();
+    assert_eq!(gate, want);
+    // glue is now UNDOABLE: replaying its journal restores base slices
+    let r2 = ef(&d, &["undo", &jpath.to_string_lossy(), "--file", &out.to_string_lossy(), "--json"], &[]);
+    assert_eq!(r2.code, 0, "{}\n{}", r2.out, r2.err);
+    let g2 = GgufFile::open(&out).unwrap();
+    let back = g2.read_tensor_bytes(g2.tensor("blk.0.ffn_gate_exps.weight").unwrap()).unwrap();
+    let basewant: Vec<u8> = (0..4u64).flat_map(|e| expert_bytes(0, 0, e, 128)).collect();
+    assert_eq!(back, basewant, "glue undo restores base slices");
+    // --stage-bytes keeps the 0.1 fallback (no journal, bytes staging)
+    let out2 = d.join("g2.gguf");
+    let r3 = ef(&d, &["glue", &base.to_string_lossy(), &donor.to_string_lossy(), "--expert", "1", "--stage-bytes", "-o", &out2.to_string_lossy(), "--json"], &[]);
+    assert_eq!(r3.code, 0, "{}\n{}", r3.out, r3.err);
+    assert!(!PathBuf::from(format!("{}.glue.journal.jsonl", out2.display())).exists(), "staged mode writes no journal");
+    let j3 = json_of(&first_json_obj(&r3.out));
+    assert!(j3.get("journal").unwrap().get("patch_journal").is_none());
+    let g3 = GgufFile::open(&out2).unwrap();
+    assert_eq!(g3.read_tensor_bytes(g3.tensor("blk.0.ffn_gate_exps.weight").unwrap()).unwrap(), want);
+}
+
+#[test]
+fn t23_inventory_addressable_per_layer() {
+    let d = tmpdir("addr");
+    let sp = split_fixture(&d, "s.gguf", "qwen3vlmoe", 2, 3, 0);
+    let r = ef(&d, &["inventory", &sp.to_string_lossy(), "--json"], &[]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let j = json_of(&first_json_obj(&r.out));
+    let layers = match j.get("census").unwrap().get("layers").unwrap() { J::Arr(a) => a.clone(), _ => panic!() };
+    assert_eq!(layers.len(), 2);
+    assert_eq!(layers[0].get("key").unwrap().as_str(), Some("blk.0"));
+    assert_eq!(layers[1].get("key").unwrap().as_str(), Some("blk.1"));
+    let gate = match &layers[1].get("roles").unwrap() {
+        J::Arr(rs) => rs.iter().find(|x| x.get("role").unwrap().as_str() == Some("gate")).unwrap().clone(),
+        _ => panic!(),
+    };
+    assert_eq!(gate.get("name_pattern").unwrap().as_str(), Some("blk.1.ffn_gate_exps.{expert}.weight"));
+    let pk = packed_fixture(&d, "p.gguf", "qwen3vlmoe", 1, 4, 0);
+    let r2 = ef(&d, &["inventory", &pk.to_string_lossy(), "--json"], &[]);
+    let j2 = json_of(&first_json_obj(&r2.out));
+    let l0 = match j2.get("census").unwrap().get("layers").unwrap() { J::Arr(a) => a[0].clone(), _ => panic!() };
+    let gate2 = match l0.get("roles").unwrap() { J::Arr(rs) => rs.iter().find(|x| x.get("role").unwrap().as_str() == Some("gate")).unwrap().clone(), _ => panic!() };
+    assert_eq!(gate2.get("name_pattern").unwrap(), &J::Null, "packed has no per-expert name template — not guessed");
+}
+
+#[test]
+fn t24_energy_report_shape() {
+    let d = tmpdir("en2");
+    let bs = fake_boxstate(&d);
+    let f = packed_fixture(&d, "p.gguf", "qwen3vlmoe", 1, 4, 0);
+    let out = d.join("e.gguf");
+    let rn = ef(&d, &["extract", &f.to_string_lossy(), "--expert", "2", "-o", &out.to_string_lossy(), "--energy", "--no-report"], &[("EXPERT_FORGE_BOX_STATE", bs.to_str().unwrap())]);
+    assert_eq!(rn.code, 2, "--energy + --no-report must refuse honestly:\n{}\n{}", rn.out, rn.err);
+    assert!(rn.err.contains("no report file"), "{}", rn.err);
+    let r2 = ef(&d, &["extract", &f.to_string_lossy(), "--expert", "2", "-o", &out.to_string_lossy(), "--energy", "--json"], &[("EXPERT_FORGE_BOX_STATE", bs.to_str().unwrap())]);
+    assert_eq!(r2.code, 0, "{}\n{}", r2.out, r2.err);
+    let rp2 = d.join("e.gguf.expert-forge.json");
+    let j2 = json_of(&std::fs::read_to_string(&rp2).unwrap());
+    assert_energy_shape(&j2);
+    assert!(r2.out.contains("wall_joules_total:1.750"), "{}", r2.out);
+    assert!(r2.out.contains("largest_rail=VDD_GPU:1.500"), "{}", r2.out);
+    assert!(r2.out.contains("energy=joules_total:1.750"), "compat token stays: {}", r2.out);
+}
+
+fn assert_energy_shape(j: &J) {
+    let e = j.get("energy").unwrap();
+    assert_ne!(e, &J::Null, "energy must be merged");
+    let rails = match e.get("rails").unwrap() { J::Arr(a) => a.clone(), _ => panic!("rails array") };
+    assert_eq!(rails.len(), 2);
+    for row in rails.iter() {
+        assert!(row.get("label").unwrap().as_str().unwrap().contains("may overlap"), "per-rail label");
+        assert!(row.get("rail").unwrap().as_str().is_some());
+        assert!(row.get("joules").unwrap().as_f64().is_some());
+    }
+    assert_eq!(e.get("wall_joules_total").unwrap().as_f64(), Some(1.75));
+    assert!(e.get("wall_joules_total_note").unwrap().as_str().unwrap().contains("NOT energy-per-operation"));
+    assert_eq!(e.get("joules_total").unwrap().as_f64(), Some(1.75), "compat alias");
+    let big = e.get("largest_rail").unwrap();
+    assert_eq!(big.get("rail").unwrap().as_str(), Some("VDD_GPU"));
+    assert_eq!(big.get("joules").unwrap().as_f64(), Some(1.5));
+}
+

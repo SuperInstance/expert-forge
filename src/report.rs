@@ -150,17 +150,42 @@ pub fn parse_energy(stdout: &str) -> J {
         }
     }
     let total: f64 = rails.values().sum();
+    // 0.2.0 honesty fix (prune-demo §6): the rails a `box-state energy` run
+    // reports OVERLAP (e.g. an ina238 bus rail also carries what a SoC rail
+    // counts), so their sum is NOT energy-per-operation — it is the rail sum
+    // over the op's wall window. Report it under an explicit label, keep the
+    // per-rail integrals first-class, and name the largest single rail as the
+    // quotable attribution figure.
+    let largest = rails.iter().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    let rail_rows = |label: bool| {
+        J::Arr(
+            rails
+                .iter()
+                .map(|(k, v)| {
+                    let mut p: Vec<(String, J)> = vec![("rail".to_string(), J::Str(k.clone())), ("joules".to_string(), J::num_f(*v))];
+                    if label {
+                        p.push(("label".to_string(), J::Str("rail integral over the op's wall window (rails may overlap; do not sum)".into())));
+                    }
+                    J::Obj(p)
+                })
+                .collect(),
+        )
+    };
     J::obj(vec![
         ("source", J::Str("box-state energy (hwmon rail sampling around the whole expert-forge run)".into())),
-        ("joules_by_rail", J::Arr(rails.iter().map(|(k, v)| J::obj(vec![("rail", J::Str(k.clone())), ("joules", J::num_f(*v))])).collect())),
+        ("rails", rail_rows(true)),
+        ("joules_by_rail", rail_rows(false)),
+        ("wall_joules_total", J::num_f(total)),
+        ("wall_joules_total_note", J::Str("naive sum of ALL rail integrals over the run window; overlapping bus rails double-count, so this is NOT energy-per-operation — quote a single rail (largest_rail) for attribution".into())),
         ("joules_total", J::num_f(total)),
+        ("joules_total_note", J::Str("compat alias of wall_joules_total (same number, same caveat)".into())),
+        ("largest_rail", largest.map(|(k, v)| J::obj(vec![("rail", J::Str(k.clone())), ("joules", J::num_f(*v)), ("label", J::Str("single-rail integral — the honest per-op figure".into()))])).unwrap_or(J::Null)),
         ("rails_detected", rails_detected.map(J::num_u).unwrap_or(J::Null)),
         ("samples", samples.map(J::num_u).unwrap_or(J::Null)),
         ("wall_s", wall_s.map(J::num_f).unwrap_or(J::Null)),
         ("mean_total_w", mean_total_w.map(J::num_f).unwrap_or(J::Null)),
         ("box_before", J::Str(before)),
-        ("box_after", J::Str(after)),
-        ("label", J::Str("joules cover the ENTIRE operation (file hashing, repack, gate) on this box; rails can overlap, prefer per-rail values for attribution".into())),
+        ("box_after", J::Str(after)),        ("label", J::Str("joules cover the ENTIRE operation (file hashing, repack, gate) on this box; rails can overlap, prefer per-rail values for attribution".into())),
     ])
 }
 
@@ -378,14 +403,29 @@ mod tests {
         let text = "RESULT cmd=[\"x\"] exit=Some(0) wall_s=1.234 samples=24\nRESULT rail=VDD_GPU joules=5.500\nRESULT rail=VDD_CPU joules=2.250\nRESULT rails=2\nRESULT mean_total_w=6.31\nRESULT before: load=7.6 tj-thermal(tz0)=53.0C\nRESULT after:  load=7.9 tj-thermal(tz0)=54.1C\n";
         let e = parse_energy(text);
         assert_eq!(e.get("joules_total").and_then(|v| v.as_f64()), Some(7.75));
+        assert_eq!(e.get("wall_joules_total").and_then(|v| v.as_f64()), Some(7.75));
+        assert!(e.get("wall_joules_total_note").unwrap().as_str().unwrap().contains("overlapping"));
         assert_eq!(e.get("rails_detected").and_then(|v| v.as_u64()), Some(2));
         let rails = e.get("joules_by_rail").unwrap();
         match rails {
             J::Arr(a) => assert_eq!(a.len(), 2),
             _ => panic!("rails not array"),
         }
+        // 0.2.0: explicit per-rail labeled array + named largest rail
+        match e.get("rails").unwrap() {
+            J::Arr(a) => {
+                assert_eq!(a.len(), 2);
+                assert!(a[0].get("label").unwrap().as_str().unwrap().contains("may overlap"));
+                assert_eq!(a[0].get("rail").unwrap().as_str(), Some("VDD_CPU"));
+            }
+            _ => panic!("rails not array"),
+        }
+        let big = e.get("largest_rail").unwrap();
+        assert_eq!(big.get("rail").unwrap().as_str(), Some("VDD_GPU"));
+        assert_eq!(big.get("joules").unwrap().as_f64(), Some(5.5));
         assert!(!e.get("box_after").unwrap().as_str().unwrap().is_empty());
     }
+
 
     #[test]
     fn add_energy_replaces_placeholder() {

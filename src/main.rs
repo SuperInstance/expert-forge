@@ -27,9 +27,24 @@ expert-forge VER — witnessed MoE expert surgery on GGUF models (expert-forge/v
 
 USAGE:
   expert-forge inventory FILE.gguf [--sha] [--json] [--report PATH] [--cell] [--tape P]
-  expert-forge extract   FILE.gguf --expert E[,E...]... -o OUT.gguf [common]
+  expert-forge extract   FILE.gguf --expert E[,E...]... [-o OUT.gguf | --layer L ...]
   expert-forge prune     FILE.gguf --keep-top K --scores FILE|JSON -o OUT.gguf [common]
-  expert-forge glue      BASE.gguf DONOR.gguf --expert E [--from-donor] -o OUT.gguf [common]
+  expert-forge prune     FILE.gguf --rosters FILE|JSON [--absent untouched|flat] [-o OUT.gguf] [common]
+  expert-forge glue      BASE.gguf DONOR.gguf --expert E [--from-donor] [--stage-bytes] -o OUT.gguf [common]
+  expert-forge modify    FILE.gguf --tensor NAME --offset O --bytes HEX|@FILE [--backup DIR] [--journal PATH] [--sha] [common]
+  expert-forge undo      JOURNAL [--file FILE.gguf] [--sha] [common]
+
+IN-PLACE VERBS (modify/undo): no -o; the input file is patched/restored through
+the gguf-mmap file journal (PatchRecord schema family — same as experiment #13's
+live patches). undo reports tamper counts and restores byte-identically.
+
+ROSTERS (--rosters, 0.2 headline): per-layer keep-lists or score maps:
+  {\"0\": [2,7], \"1\": {\"scores\": {\"0\":0.9,...}, \"keep_top\": 3}, \"2\": {\"keep_all\": true}}
+  wrapped: {\"schema\":\"expert-forge-rosters/v1\",\"absent\":\"untouched\",\"layers\":{...}}
+  array values are KEPT INDICES (not scores). Layer keys: \"0\" or \"blk.0\".
+  ABSENT-LAYER POLICY (loud): default --absent untouched = unnamed layers keep
+  ALL experts (no cross-layer extrapolation — the prune-demo's limit). Use
+  --absent flat (requires --scores + --keep-top) to fall back to the flat roster.
 
 COMMON FLAGS:
   -o, --output PATH       output GGUF (required for extract/prune/glue)
@@ -55,7 +70,7 @@ fn usage() -> String {
     USAGE_T.replace("VER", VERSION)
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Opts {
     cmd: String,
     files: Vec<String>,
@@ -77,6 +92,16 @@ struct Opts {
     max_temp: Option<f64>,
     box_label: Option<String>,
     from_donor: bool,
+    rosters: Option<String>,
+    absent: Option<String>,
+    layer: Option<usize>,
+    stage_bytes: bool,
+    tensor: Option<String>,
+    offset: Option<u64>,
+    bytes: Option<String>,
+    backup: Option<String>,
+    journal: Option<String>,
+    file: Option<String>,
 }
 
 const DEFAULT_MAX_RAM_MIB: u64 = 16384;
@@ -127,7 +152,7 @@ fn parse_opts(argv: &[String]) -> Result<Opts, String> {
             }};
         }
         match a.as_str() {
-            "inventory" | "extract" | "prune" | "glue" if o.cmd.is_empty() => o.cmd = a,
+            "inventory" | "extract" | "prune" | "glue" | "modify" | "undo" if o.cmd.is_empty() => o.cmd = a,
             "-o" | "--output" => o.output = Some(getv!(a)),
             "--expert" => parse_experts(&getv!(a), &mut o.experts)?,
             "--keep-top" => o.keep_top = Some(getv!(a).parse().map_err(|_| "bad --keep-top".to_string())?),
@@ -146,6 +171,16 @@ fn parse_opts(argv: &[String]) -> Result<Opts, String> {
             "--max-temp" => o.max_temp = Some(getv!(a).parse().map_err(|_| "bad --max-temp".to_string())?),
             "--box" => o.box_label = Some(getv!(a)),
             "--from-donor" => o.from_donor = true,
+            "--rosters" => o.rosters = Some(getv!(a)),
+            "--absent" => { let v = getv!(a); if !matches!(v.as_str(), "untouched" | "flat") { return Err(format!("--absent must be untouched|flat, got {v:?}")); } o.absent = Some(v); }
+            "--layer" => o.layer = Some(getv!(a).parse().map_err(|_| "bad --layer".to_string())?),
+            "--stage-bytes" => o.stage_bytes = true,
+            "--tensor" => o.tensor = Some(getv!(a)),
+            "--offset" => o.offset = Some(getv!(a).parse().map_err(|_| "bad --offset (bytes, integer)".to_string())?),
+            "--bytes" => o.bytes = Some(getv!(a)),
+            "--backup" => o.backup = Some(getv!(a)),
+            "--journal" => o.journal = Some(getv!(a)),
+            "--file" => o.file = Some(getv!(a)),
             "--no-banner" => {}
             s if s.starts_with("--") => return Err(format!("unknown flag {s:?}")),
             p => o.files.push(p.to_string()),
@@ -186,7 +221,7 @@ fn run(argv: &[String]) -> RunResult {
     }
     let o = parse_opts(argv).map_err(|e| err("cli", format!("{e}\n{}", usage())))?;
     if o.cmd.is_empty() {
-        return Err(err("cli", format!("no subcommand (expected inventory|extract|prune|glue)\n{}", usage())));
+        return Err(err("cli", format!("no subcommand (expected inventory|extract|prune|glue|modify|undo)\n{}", usage())));
     }
     if o.energy && !report::is_energy_inner() {
         return run_energy_outer(argv, &o);
@@ -201,6 +236,8 @@ fn run(argv: &[String]) -> RunResult {
         "extract" => cmd_shrink(&o, "extract", argv, inner_witness_suppressed),
         "prune" => cmd_shrink(&o, "prune", argv, inner_witness_suppressed),
         "glue" => cmd_glue(&o, argv, inner_witness_suppressed),
+        "modify" => cmd_modify(&o, argv, inner_witness_suppressed),
+        "undo" => cmd_undo(&o, argv, inner_witness_suppressed),
         other => Err(err(other, "unreachable")),
     }
 }
@@ -218,7 +255,23 @@ fn resolve_report_path(o: &Opts) -> Option<PathBuf> {
     if let Some(p) = &o.report_path {
         return Some(PathBuf::from(p));
     }
-    o.output.as_deref().and_then(|out| report::default_report_path(Some(Path::new(out))))
+    if let Some(out) = &o.output {
+        return report::default_report_path(Some(Path::new(out)));
+    }
+    // in-place verbs have no output file: anchor the report on the journal
+    // (modify/undo) so --energy/--cell/--tape still work uniformly.
+    if o.cmd == "modify" || o.cmd == "undo" {
+        if let Some(j) = &o.journal {
+            return Some(PathBuf::from(format!("{j}.expert-forge.json")));
+        }
+        let jp = if o.cmd == "undo" {
+            o.files.first().cloned()
+        } else {
+            o.files.first().map(|f| ops::default_journal_path(Path::new(f)).display().to_string())
+        };
+        return jp.map(|j| PathBuf::from(format!("{j}.expert-forge.json")));
+    }
+    None
 }
 
 fn inner_args(argv: &[String]) -> Vec<String> {
@@ -251,8 +304,11 @@ fn run_energy_outer(argv: &[String], o: &Opts) -> RunResult {
         let (cell_note, tape_note) = emit_witness_capture(&merged, &mtext, o, argv, Some(&rp)).map_err(|e| forge_err(&op, e))?;
         let _ = (&cell_note, &tape_note); // printed by emit helper into RESULT tail
     }
-    let total = er.energy.get("joules_total").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    println!("RESULT status=ok op={op} energy=joules_total:{total:.3} merged_report={}", rp.display());
+    let total = er.energy.get("wall_joules_total").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let jr = er.energy.get("joules_total").and_then(|v| v.as_f64()).unwrap_or(total);
+    let lrail = er.energy.get("largest_rail").and_then(|v| v.get("rail")).and_then(|v| v.as_str()).unwrap_or("none").to_string();
+    let lj = er.energy.get("largest_rail").and_then(|v| v.get("joules")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    println!("RESULT status=ok op={op} energy=joules_total:{jr:.3} wall_joules_total:{total:.3} largest_rail={lrail}:{lj:.3} merged_report={}", rp.display());
     Ok(ExitCode::SUCCESS)
 }
 
@@ -316,6 +372,19 @@ fn result_line(op: &str, outcome: &OpOutcome, rp: Option<&Path>, cell_note: &str
     let sel = &outcome.selection;
     let s = |v: &J, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("?").to_string();
     let u = |v: &J, k: &str| v.get(k).and_then(|x| x.as_u64());
+    if op == "modify" || op == "undo" {
+        let journal = outcome.journal.get("journal_path").and_then(|v| v.as_str()).unwrap_or("?");
+        let scope = if op == "modify" {
+            format!("{}@{}+{}", s(sel, "tensor"), u(sel, "offset_in_tensor").unwrap_or(0), u(sel, "len").unwrap_or(0))
+        } else {
+            format!("{}records", u(sel, "records_undone").unwrap_or(0))
+        };
+        let verified = matches!(out.get("verified"), Some(J::Bool(true)));
+        return format!(
+            "RESULT status=ok op={op} file={} scope={} journal={} verified={} report={}{}{}",
+            s(out, "path"), scope, journal, verified, rp.map(|p| p.display().to_string()).unwrap_or_else(|| "-".into()), cell_note, tape_note,
+        );
+    }
     let experts = u(sel, "kept_count")
         .or_else(|| u(sel, "expert"))
         .or_else(|| u(out, "expert_count"))
@@ -379,20 +448,52 @@ fn cmd_shrink(o: &Opts, op_name: &'static str, argv: &[String], witness_suppress
     let op = op_name.to_string();
     let file = o.files.first().map(PathBuf::from).ok_or_else(|| err(&op, format!("{op_name} needs an input GGUF path")))?;
     let output = o.output.clone().ok_or_else(|| err(&op, format!("{op_name} needs -o/--output")))?;
-    let keep: Vec<usize> = match op_name {
-        "extract" => {
-            if o.experts.is_empty() {
-                return Err(err(&op, "extract needs at least one --expert E[,E...]"));
+    let g = GgufFile::open(&file).map_err(|e| err(&op, format!("{}: {e}", file.display())))?;
+    let c = census(&g);
+    let max_ram = o.max_ram_mib.unwrap_or(DEFAULT_MAX_RAM_MIB).saturating_mul(1 << 20);
+    let thermal = report::thermal_precheck(o.max_temp.unwrap_or(DEFAULT_MAX_TEMP)).map_err(|e| forge_err(&op, e))?;
+    let t0 = Instant::now();
+    let started_utc = report::utc_now();
+    let inline_label = |s: &str| -> String {
+        if s.trim_start().starts_with('{') || s.trim_start().starts_with('[') { "inline".to_string() } else { format!("file:{s}") }
+    };
+    let outcome = match (op_name, o.rosters.as_deref(), o.layer) {
+        ("prune", Some(rs), None) => {
+            // 0.2 headline: per-layer rosters (the prune-demo proved one-layer
+            // evidence must not be extrapolated uniformly across 48 layers).
+            let (map, declared) = ops::parse_rosters(rs).map_err(|e| forge_err(&op, e))?;
+            let absent = match (&o.absent, declared) {
+                (Some(s), _) => ops::parse_absent(s).map_err(|e| forge_err(&op, e))?,
+                (None, Some(d)) => d,
+                (None, None) => ops::AbsentPolicy::Untouched,
+            };
+            let flat = if absent == ops::AbsentPolicy::Flat {
+                let src = o.scores.clone().ok_or_else(|| err(&op, "--absent flat needs --scores for the layers the roster file omits"))?;
+                let k = o.keep_top.ok_or_else(|| err(&op, "--absent flat needs --keep-top for the layers the roster file omits"))?;
+                let sc = ops::parse_scores(&src).map_err(|e| forge_err(&op, e))?;
+                Some((sc, k))
+            } else {
+                None
+            };
+            let plans = ops::build_roster_plans(&c, &map, absent, flat.as_ref().map(|(sc, k)| (&*sc, *k)), o.keep_top).map_err(|e| forge_err(&op, e))?;
+            let mut extra: Vec<(&'static str, J)> = vec![
+                ("rosters_source", J::Str(inline_label(rs))),
+                ("absent_policy", J::Str(absent.as_str().to_string())),
+                ("scoring_note", J::Str("per-layer rosters supplied by the caller; expert-forge ranked nothing (no scoring model ran here)".into())),
+            ];
+            if let Some(src) = &o.scores {
+                extra.push(("scores_source", J::Str(inline_label(src))));
             }
-            o.experts.clone()
+            if let Some(k) = o.keep_top {
+                extra.push(("keep_top", J::num_u(k as u64)));
+            }
+            ops::shrink_file_planned(&file, Path::new(&output), &plans, "rosters", op_name, extra, o.spot_all, max_ram).map_err(|e| forge_err(&op, e))?
         }
-        "prune" => {
-            let k = o.keep_top.ok_or_else(|| err(&op, "prune needs --keep-top K"))?;
-            let src = o.scores.clone().ok_or_else(|| err(&op, "prune needs --scores FILE|inline-json (0.1.0 does not compute importance itself)"))?;
+        ("prune", None, None) => {
+            let k = o.keep_top.ok_or_else(|| err(&op, "prune needs --keep-top K --scores FILE|JSON (flat) or --rosters FILE|JSON (per-layer)"))?;
+            let src = o.scores.clone().ok_or_else(|| err(&op, "prune needs --scores FILE|inline-json (expert-forge does not compute importance itself)"))?;
             let scores = ops::parse_scores(&src).map_err(|e| forge_err(&op, e))?;
-            let g = GgufFile::open(&file).map_err(|e| err(&op, format!("{}: {e}", file.display())))?;
-            let c = census(&g);
-            let n = ops::uniform_experts(&c).map_err(|e| forge_err(&op, e))?;
+            let n = ops::flat_uniform(&c).map_err(|e| forge_err(&op, e))?;
             let missing: Vec<usize> = (0..n).filter(|i| !scores.contains_key(i)).collect();
             if !missing.is_empty() {
                 return Err(err(&op, format!("scores must cover every expert 0..{n}; missing {missing:?}")));
@@ -400,34 +501,51 @@ fn cmd_shrink(o: &Opts, op_name: &'static str, argv: &[String], witness_suppress
             if k == 0 || k > n {
                 return Err(err(&op, format!("--keep-top {k} out of range (file has {n} experts; pruning everything is not a thing)")));
             }
-            ops::top_k(&scores, k)
+            let keep = ops::top_k(&scores, k);
+            let label = inline_label(&src);
+            let extra = vec![
+                ("scores_source", J::Str(label)),
+                ("keep_top", J::num_u(k as u64)),
+                ("scoring_note", J::Str("importance scores supplied by the caller; expert-forge only ranked them (no scoring model ran here)".into())),
+            ];
+            ops::shrink_file(&file, Path::new(&output), &keep, op_name, extra, o.spot_all, max_ram).map_err(|e| forge_err(&op, e))?
         }
+        ("extract", None, Some(layer)) => {
+            // single-layer targeting: prune ONLY blk.N to the listed experts,
+            // every other layer untouched (no extrapolation).
+            if o.experts.is_empty() {
+                return Err(err(&op, "extract --layer needs at least one --expert E[,E...]"));
+            }
+            let found = c.layers.iter().find(|l| l.layer as usize == layer);
+            let lc = match found {
+                Some(x) => x,
+                None => return Err(err(&op, format!("layer {layer} not found in file (MoE layers: {:?})", c.layers.iter().map(|l| l.layer).collect::<Vec<_>>())))
+            };
+            let n = lc.n_experts.ok_or_else(|| err(&op, format!("layer {layer} has no usable expert evidence")))?;
+            if let Some(&bad) = o.experts.iter().find(|e| **e >= n) {
+                return Err(err(&op, format!("expert {bad} out of range for layer {layer} (0..{n})")));
+            }
+            let mut entry = ops::RosterEntry::default();
+            entry.keep = Some(o.experts.clone());
+            let mut map = std::collections::BTreeMap::new();
+            map.insert(layer as u32, entry);
+            let plans = ops::build_roster_plans(&c, &map, ops::AbsentPolicy::Untouched, None, None).map_err(|e| forge_err(&op, e))?;
+            let extra = vec![
+                ("target_layer", J::num_u(layer as u64)),
+                ("rosters_source", J::Str(format!("extract --layer {layer}"))),
+            ];
+            ops::shrink_file_planned(&file, Path::new(&output), &plans, "rosters", op_name, extra, o.spot_all, max_ram).map_err(|e| forge_err(&op, e))?
+        }
+        ("extract", None, None) => {
+            if o.experts.is_empty() {
+                return Err(err(&op, "extract needs at least one --expert E[,E...]"));
+            }
+            ops::shrink_file(&file, Path::new(&output), &o.experts, op_name, vec![], o.spot_all, max_ram).map_err(|e| forge_err(&op, e))?
+        }
+        ("extract", Some(_), _) => return Err(err(&op, "extract --rosters is prune's form; for extract use --layer L --expert E...")),
+        ("prune", Some(_), Some(_)) => return Err(err(&op, "--layer is for extract; prune targets layers inside the roster file")),
         _ => return Err(err(&op, "unreachable")),
     };
-    let thermal = report::thermal_precheck(o.max_temp.unwrap_or(DEFAULT_MAX_TEMP)).map_err(|e| forge_err(&op, e))?;
-    let t0 = Instant::now();
-    let started_utc = report::utc_now();
-    let extra: Vec<(&'static str, J)> = if op_name == "prune" {
-        let src = o.scores.clone().unwrap_or_default();
-        let label = if src.trim_start().starts_with('{') || src.trim_start().starts_with('[') { "inline".to_string() } else { format!("file:{src}") };
-        vec![
-            ("scores_source", J::Str(label)),
-            ("keep_top", J::num_u(o.keep_top.unwrap_or(0) as u64)),
-            ("scoring_note", J::Str("importance scores supplied by the caller; expert-forge only ranked them (no scoring model ran here)".into())),
-        ]
-    } else {
-        vec![]
-    };
-    let outcome = ops::shrink_file(
-        &file,
-        Path::new(&output),
-        &keep,
-        op_name,
-        extra,
-        o.spot_all,
-        o.max_ram_mib.unwrap_or(DEFAULT_MAX_RAM_MIB).saturating_mul(1 << 20),
-    )
-    .map_err(|e| forge_err(&op, e))?;
     finish_op(o, outcome, &started_utc, &t0, argv, thermal, witness_suppressed)
 }
 
@@ -448,6 +566,7 @@ fn cmd_glue(o: &Opts, argv: &[String], witness_suppressed: bool) -> RunResult {
         o.experts[0],
         Path::new(&output),
         o.max_replace_mib.unwrap_or(DEFAULT_MAX_REPLACE_MIB).saturating_mul(1 << 20),
+        o.stage_bytes,
     )
     .map_err(|e| forge_err(&op, e))?;
     // record the explicit --from-donor marker (direction was already donor->base)
@@ -457,6 +576,35 @@ fn cmd_glue(o: &Opts, argv: &[String], witness_suppressed: bool) -> RunResult {
             m.push(("from_donor".to_string(), J::Bool(true)));
         }
     }
+    finish_op(o, outcome, &started_utc, &t0, argv, thermal, witness_suppressed)
+}
+
+fn cmd_modify(o: &Opts, argv: &[String], witness_suppressed: bool) -> RunResult {
+    let op = "modify".to_string();
+    let file = o.files.first().map(PathBuf::from).ok_or_else(|| err(&op, "modify needs a target GGUF path"))?;
+    let tensor = o.tensor.clone().ok_or_else(|| err(&op, "modify needs --tensor NAME"))?;
+    let offset = o.offset.ok_or_else(|| err(&op, "modify needs --offset O (bytes, tensor-relative)"))?;
+    let bsrc = o.bytes.clone().ok_or_else(|| err(&op, "modify needs --bytes HEX|@FILE"))?;
+    let bytes = ops::parse_bytes_arg(&bsrc).map_err(|e| forge_err(&op, e))?;
+    let journal = ops::modify_journal_path(&file, o.journal.as_deref().map(Path::new), o.backup.as_deref().map(Path::new)).map_err(|e| forge_err(&op, e))?;
+    let thermal = report::thermal_precheck(o.max_temp.unwrap_or(DEFAULT_MAX_TEMP)).map_err(|e| forge_err(&op, e))?;
+    let t0 = Instant::now();
+    let started_utc = report::utc_now();
+    let outcome = ops::modify_file(&file, &tensor, offset, &bytes, &journal, o.sha).map_err(|e| forge_err(&op, e))?;
+    // anchor the report on the ACTUAL journal path (--backup/--journal aware)
+    let mut oc = o.clone();
+    oc.journal = Some(journal.display().to_string());
+    finish_op(&oc, outcome, &started_utc, &t0, argv, thermal, witness_suppressed)
+}
+
+fn cmd_undo(o: &Opts, argv: &[String], witness_suppressed: bool) -> RunResult {
+    let op = "undo".to_string();
+    let journal = o.files.first().map(PathBuf::from).ok_or_else(|| err(&op, "undo needs a JOURNAL path (positional)"))?;
+    let file = o.file.clone().map(PathBuf::from).ok_or_else(|| err(&op, "undo needs --file GGUF (journal records store offsets, not paths)"))?;
+    let thermal = report::thermal_precheck(o.max_temp.unwrap_or(DEFAULT_MAX_TEMP)).map_err(|e| forge_err(&op, e))?;
+    let t0 = Instant::now();
+    let started_utc = report::utc_now();
+    let outcome = ops::undo_file(&journal, &file, o.sha).map_err(|e| forge_err(&op, e))?;
     finish_op(o, outcome, &started_utc, &t0, argv, thermal, witness_suppressed)
 }
 

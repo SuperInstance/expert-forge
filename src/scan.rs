@@ -377,6 +377,7 @@ pub fn census_value(c: &Census) -> J {
                             J::obj(vec![
                                 ("role", J::Str(r.role.as_str().to_string())),
                                 ("name", J::Str(r.name.clone())),
+                                ("name_pattern", expert_name_pattern(&r.name).map(J::Str).unwrap_or(J::Null)),
                                 ("dims", J::Arr(r.dims.iter().map(|d| J::num_u(*d)).collect())),
                                 ("dtype", r.dtype.clone().map(J::Str).unwrap_or(J::Null)),
                                 ("dtype_code", J::num_u(r.dtype_code as u64)),
@@ -389,6 +390,7 @@ pub fn census_value(c: &Census) -> J {
                 );
                 J::obj(vec![
                     ("layer", J::num_u(l.layer as u64)),
+                    ("key", J::Str(format!("blk.{}", l.layer))),
                     ("pattern", J::Str(l.pattern.as_str().to_string())),
                     ("n_experts", l.n_experts.map(|n| J::num_u(n as u64)).unwrap_or(J::Null)),
                     ("roles", roles),
@@ -416,6 +418,20 @@ pub fn census_value(c: &Census) -> J {
         ("mismatches", J::Arr(c.mismatches.iter().map(|s| J::Str(s.clone())).collect())),
         ("exactness", J::Str("exact: full tensor-directory scan, metadata-only (no sampling)".into())),
     ])
+}
+
+/// Derive the per-expert naming template from a representative split
+/// tensor name: `blk.3.ffn_gate_exps.12.weight` ->
+/// `blk.3.ffn_gate_exps.{expert}.weight`. `None` when the name carries no
+/// numeric expert segment (packed layouts, routers) — never guessed.
+pub fn expert_name_pattern(name: &str) -> Option<String> {
+    let mut parts: Vec<&str> = name.split('.').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let hit = (3..parts.len()).find(|&i| parts[i].parse::<usize>().is_ok())?;
+    parts[hit] = "{expert}";
+    Some(parts.join("."))
 }
 
 /// Int metadata values must keep their wire type when rewritten; map n to the
@@ -450,6 +466,18 @@ mod tests {
         assert_eq!(classify("blk.0.attn_q.weight"), None);
         assert_eq!(classify("blk.0.ffn_gate.weight"), None);
         assert_eq!(classify("token_embd.weight"), None);
+    }
+
+    #[test]
+    fn name_pattern_split_and_packed() {
+        assert_eq!(
+            expert_name_pattern("blk.3.ffn_gate_exps.12.weight").as_deref(),
+            Some("blk.3.ffn_gate_exps.{expert}.weight")
+        );
+        assert_eq!(expert_name_pattern("blk.0.ffn_gate.12").as_deref(), Some("blk.0.ffn_gate.{expert}"));
+        assert_eq!(expert_name_pattern("blk.0.ffn_gate_exps.weight"), None);
+        assert_eq!(expert_name_pattern("blk.0.ffn_gate_inp.weight"), None);
+        assert_eq!(expert_name_pattern("token_embd.weight"), None);
     }
 
     #[test]
