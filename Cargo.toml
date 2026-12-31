@@ -1,0 +1,20 @@
+[package]
+name = "expert-forge"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+license = "MIT OR Apache-2.0"
+description = "Witnessed MoE expert-surgery CLI over GGUF: inventory, extract, prune and glue experts on top of the gguf-mmap writer/repack, emitting expert-forge/v1 JSON reports with sha256 manifests, optional box-state energy labels, quilt-cell/v1 envelopes and hash-chained witness tapes"
+repository = "https://github.com/SuperInstance/expert-forge"
+documentation = "https://docs.rs/expert-forge"
+readme = "README.md"
+keywords = ["gguf", "moe", "llama", "repack", "witness"]
+categories = ["command-line-utilities", "science"]
+exclude = ["tests/**"]
+
+[dependencies]
+gguf-mmap = { version = "0.3", default-features = false }
+fleet-cell = "0.1"
+
+[profile.release]
+opt-level = 2
