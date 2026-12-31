@@ -9,7 +9,7 @@
 //! conventions (`schema` first key, exit codes 0=ok / 1=findings / 2=error /
 //! 3=refused, `RESULT key=value` lines, honest labels beside every number).
 //!
-//! ## Verbs (0.2.0)
+//! ## Verbs (0.3.0)
 //!
 //! * `inventory` — exact expert census, **addressable per layer** (packed-3D
 //!   vs split layout, `blk.N` keys, per-expert byte sizes, split naming
@@ -86,9 +86,21 @@
 //! * Per-layer rosters (0.2) with MIXED kept counts remove `*.expert_count`
 //!   metadata (a scalar cannot describe them) and llama.cpp assumes uniform
 //!   counts — mixed-count files are evidence artifacts, not servable models.
-//! * COMPOSE (weight-diff deltas -> edits) is 0.3 scope: weight-diff 0.2.0
-//!   (whole-file a/b sha256 digest fields) was not live on crates.io at
-//!   release time — see the CHANGELOG.
+//! * `taskvec BASE TARGET --lambda L -o OUT` (0.3 headline) — native dequant
+//!   -> task-arithmetic -> requant (exp #14's math in-tool): per-block scale
+//!   blend `d' = f16(d1 + λ(d2-d1))`, f64 elementwise target, nearest
+//!   requant (round-half-even, the #14 numpy port). Exact at λ=1 (asserted
+//!   per tensor, exit 2 otherwise), per-format error stats in the report,
+//!   PatchRecord-per-tensor journal + repack `.part` gate. Supported: f32
+//!   f16 bf16 q4_0 q4_1 q5_0 q5_1 q8_0 q4_K q5_K q6_K; anything else in a
+//!   changed tensor is refused, never approximated.
+//! * `modify FILE --ops OPS.json` (0.3) — batch byte edits from a JSON
+//!   ops-file through ONE journal (overlap refused up-front); the answer to
+//!   #14's "238 CLI calls per transfer" friction.
+//! * `compose BASE REPORT.json -o OUT` (0.3) — consume a weight-diff/v1
+//!   0.2.0 report, verify both whole-file digest anchors (a_sha256/
+//!   b_sha256), then transplant the report's bytes_differ tensors from the
+//!   donor through journal + gate. Census composition, not arithmetic.
 //! * The router keeps base semantics under glue (donor router columns are not
 //!   copied); cross-dtype glue is refused (needs fleet-cert bounds).
 //! * llama.cpp generation smokes are NOT part of the gate — reparse, table
@@ -98,6 +110,7 @@
 #![warn(missing_docs)]
 
 pub mod ops;
+pub mod quant;
 pub mod report;
 pub mod scan;
 

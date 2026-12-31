@@ -9,13 +9,14 @@ gguf-mmap / moe-scan / fleet-cell in the SuperInstance fleet: zero third-party
 dependencies, `std` only, no `unsafe`.
 
 Design source: `fleet-handoff/reports/expert-extractor-lane.md` (EXTRACT /
-PRUNE / GLUE / MODIFY / COMPOSE taxonomy). 0.2.0 ships the taxonomy the
+PRUNE / GLUE / MODIFY / COMPOSE taxonomy). 0.2.0 shipped the taxonomy the
 prune-demo (2026-12-30) proved necessary: **per-layer rosters**, **MODIFY**
 (in-place byte surgery riding gguf-mmap's file journal, with `undo`),
 **streamed journaled glue** (no whole-tensor RAM staging), and an honest
-energy block. Only COMPOSE stays out — it needs weight-diff 0.2's whole-file
-digest fields, which were not live on crates.io at release time (see
-Boundaries).
+energy block. 0.3.0 closes the taxonomy: **TASKVEC** (native
+dequant -> task-arithmetic -> requant, exp #14's math in-tool),
+**batch MODIFY ops-files** (one journal for a whole patch-set), and
+**COMPOSE** riding weight-diff 0.2.0's whole-file digest anchors.
 
 ## Install
 
@@ -51,6 +52,19 @@ expert-forge prune model.gguf --rosters rosters.json -o mixed.gguf
 expert-forge extract model.gguf --layer 0 --expert 49,101,111 -o l0.gguf
 
 # MODIFY: journaled in-place byte edit (PatchRecord family) + UNDO
+expert-forge modify model.gguf --tensor blk.7.ffn_gate_exps.weight --offset 4096 --bytes @slice.bin
+# MODIFY --OPS: a WHOLE patch-set from one JSON file, ONE journal, overlaps refused
+expert-forge modify model.gguf --ops patches.json   # [{tensor, offset?, bytes_hex|bytes_file}, ...]
+
+# TASKVEC (0.3 headline): base + lambda*(target - base), dequant -> arithmetic
+# -> requant, journaled; lambda=1 rebuilds target bytes EXACTLY (asserted)
+expert-forge taskvec sft1.gguf sft2.gguf --lambda 1.0 -o transferred.gguf
+expert-forge taskvec a.gguf b.gguf --lambda 0.5 -o half.gguf --layer 0 --layer 1   # per-layer
+
+# COMPOSE (0.3): transplant the bytes_differ tensors of a weight-diff/v1 0.2
+# report into base, both whole-file sha256 anchors verified (exit 2 otherwise)
+weight-diff a.gguf donor.gguf --json > diff.json
+expert-forge compose a.gguf diff.json -o composed.gguf
 expert-forge modify model.gguf --tensor blk.0.ffn_gate_exps.weight \
     --offset 4096 --bytes @patch.bin --backup ./backups
 expert-forge undo ./backups/model.expert-forge.journal.jsonl --file model.gguf --sha
@@ -120,6 +134,38 @@ files are per-layer evidence artifacts.
 # roster (64 of 128); layers 1..47 keep everything until they are measured
 expert-forge prune source.gguf --rosters rosters.json -o per-layer.gguf
 ```
+
+## Task vectors (`taskvec`) — the exp #14 worked example
+
+`taskvec` is `output = base + λ·(target − base)` computed in weight space and
+requantized back onto the file's own grid — the math experiment #14
+hand-rolled in numpy (`fleet-handoff/data/exp14-task-vector-2026-12-30/`),
+now in-tool and witnessed:
+
+```sh
+expert-forge taskvec wide4-sft1.gguf wide4-sft2.gguf --lambda 1.0 -o transferred.gguf --cell --tape tape.jsonl
+```
+
+* Per 32-weight block (q4_0): `d' = f16(d1 + λ(d2−d1))`, target
+  `t = deq1 + λ(deq2−deq1)` in f64, requant
+  `q' = clamp(round_half_even(t/d') + 8, 0, 15)` — the SAME nearest-rounding
+  the #14 script used (numpy's `np.round` is half-to-EVEN). K-quants blend
+  the f16 super/min scales and the integer sub-block scales/mins too.
+* Measured on the #14 pair (wide4-gemma3 sft1→sft2, 7 LoRA targets × 34 q4_0
+  layers = 238 tensors): **λ=1.0 rebuilt 238/238 tensors byte-equal to
+  sft2** (applied data-region sha256 `f3b34bae3b88…` == sft2's blob region)
+  and **λ=0.5 requant error mean 4.3e-5 ≈ 0.34% of mean weight magnitude**
+  (per-kind 0.19–0.44%). 0.3.0 re-derives both numbers as test expectations
+  on synthetic q4_0/q8_0/f16/f32 fixtures; the λ=1 exactness is asserted at
+  runtime per tensor (any mismatch = exit 2, nothing ships).
+* λ anchors: `--lambda 1.0` emits target bytes, `--lambda 0.0` base bytes
+  (the definition anchors; the non-shortcut requant path is separately
+  proven nibble-exact). Any λ in/out of [0,1] is accepted arithmetic.
+* Refusals are loud: differing tensor with an unimplemented dtype (q2_K,
+  IQ*, …) or per-tensor dims/dtype mismatch = exit 2 with the list.
+* Every changed tensor = ONE PatchRecord in `<out>.taskvec.journal.jsonl` —
+  `undo` restores the pure-base repack; per-dtype error stats and the
+  exactness count ride in the `expert-forge/v1` report.
 
 ## Journal methods (read this before trusting a number)
 

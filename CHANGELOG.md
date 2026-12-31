@@ -1,6 +1,58 @@
 # Changelog
 
+## 0.3.0 — 2026-12-31
+
+Additive minor release answering experiment #14's three tool requests
+(`fleet-handoff/data/exp14-task-vector-2026-12-30/SUMMARY.json`
+`tool_requests_0_3`). Zero new dependencies.
+
+* **`taskvec BASE TARGET --lambda L -o OUT`** (headline) — native
+  dequant -> task-arithmetic -> requant, a byte-faithful port of #14's numpy
+  path: per-block scale blend `d' = f16(d1 + λ(d2−d1))`, f64 elementwise
+  target `t = v1 + λ(v2−v1)`, nearest requant
+  `q' = clamp(round_half_even(t/d') + off, lo, hi)` — `np.round` semantics
+  (half-to-EVEN), not f64::round. Exactness anchors: λ=1.0 emits the
+  TARGET's bytes byte-for-byte (asserted per tensor by digest — any mismatch
+  is exit 2, a task vector that is not the target at full strength is never
+  shipped), λ=0.0 emits base; the NON-shortcut requant is proven
+  nibble-exact at equal endpoints for every supported format (the #14
+  selftest port `quant_lam1_requant_path_is_nibble_exact`). Formats: f32
+  f16 bf16 q4_0 q4_1 q5_0 q5_1 q8_0 q4_K q5_K q6_K (layouts ported from
+  llama.cpp `ggml-quants.c` dequantize_row_* / ggml-common.h block structs,
+  sizes cross-checked against the gguf-mmap dtype table); K-quant
+  interpolation blends the f16 super/min scales AND the integer sub-block
+  scales/mins (6-bit q4_K/q5_K, int8 q6_K). Any other dtype in a CHANGED
+  tensor is refused exit 2 with the list — never approximated silently.
+  Census: every tensor byte-compared (chunked, nothing sampled); per-tensor
+  dims/dtype mismatches are exit 2. Reports: `selection.exactness_at_lambda1`,
+  per-dtype `requant_error_by_dtype` (mean/max |requantized − float target|,
+  #14 measured mean 4.3e-5 ≈ 0.34% of mean weight magnitude at λ=0.5, and
+  238/238 byte-exact at λ=1.0), per-tensor rows with written digests.
+  Mechanics: repack `.part` gate for the container, then ONE PatchRecord per
+  changed tensor through the output journal — the whole vector is undoable
+  back to the pure-base repack.
+* **`modify FILE --ops OPS.json`** — batch byte edits from a JSON ops-file
+  (`[{tensor, offset?, bytes_hex|bytes_file}]`, or `{ops: [...]}`) applied in
+  ONE pass through ONE journal; overlapping ranges in one tensor are refused
+  BEFORE any byte moves; same backup/undo semantics and PatchRecord schema
+  as single modify. #14's "238 CLI calls per transfer is the friction" dies
+  here.
+* **`compose BASE REPORT.json -o OUT`** — weight-diff/v1 0.2.0 reports are
+  now consumable: base's whole-file sha256 MUST equal the report's
+  `a_sha256` and the b-file's sha MUST equal `b_sha256` (exit 2 otherwise —
+  the digest fields weight-diff 0.2.0 added are the point; its 0.2 deferral
+  condition is resolved). The report's `bytes_differ` tensors are transplanted
+  from the donor through journal + gate (per-tensor `sha256_b` verified when
+  present). Honest scope: this composes weight-diff's CENSUS, not arithmetic
+  — arithmetic is `taskvec`. The report is parsed by hand from the stable
+  schema (no weight-diff dependency).
+* Reports stay `expert-forge/v1` with ADDITIVE fields only; tape/cell/energy
+  witness paths run unchanged over the new ops.
+* Tests: 40 -> 58 (quant unit 8 incl. the #14 selftest port, taskvec/ops/compose
+  integration 9, doctests 3).
+
 ## 0.2.0 — 2026-12-31
+
 
 Additive minor release, driven by the tool gaps the fleet's first real user
 (the prune-demo, `fleet-handoff/data/prune-demo-2026-12-30/REPORT.md` §5–§6)

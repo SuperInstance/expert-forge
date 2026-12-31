@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use fleet_cell::json::Value as J;
 use gguf_mmap::{write_gguf, GgufFile, GgufSpec, Journal, RepackEdits, RepackError, SpecTensor, TensorSource, Value};
 
+use crate::quant::{self, Agg, QKind};
 use crate::report::utc_now;
 use crate::scan::{census, classify, Census, Pattern, Role};
 
@@ -1580,4 +1581,766 @@ mod tests {
         c.layers[0].n_experts = None;
         assert!(build_roster_plans(&c, &m, AbsentPolicy::Untouched, None, None).is_err());
     }
+}
+
+// ---------------------------------------------------------------------------
+// 0.3.0 -- batch MODIFY ops-files, native task vectors, weight-diff compose
+// ---------------------------------------------------------------------------
+
+/// One op of a batch MODIFY ops-file: replace `bytes.len()` bytes of tensor
+/// `tensor` at tensor-relative `offset`.
+#[derive(Clone, Debug)]
+pub struct ModifyOp {
+    /// Target tensor name.
+    pub tensor: String,
+    /// Byte offset inside the tensor (default 0).
+    pub offset: u64,
+    /// Replacement bytes.
+    pub bytes: Vec<u8>,
+    /// Where the bytes came from (report label: `hex` or `file:PATH`).
+    pub source: String,
+}
+
+/// Parse a batch-MODIFY ops payload: a JSON array of ops, or
+/// `{"schema": "expert-forge-ops/v1"?, "ops": [...]}`. Each op object:
+/// `{"tensor": NAME, "offset": N?, "bytes_hex": HEX | "bytes_file": PATH}`
+/// (exactly one byte source). Returns `(source_label, ops)`.
+///
+/// ```
+/// use expert_forge::ops::parse_ops_file;
+/// let (label, ops) = parse_ops_file(r#"[{"tensor":"a.weight","offset":2,"bytes_hex":"deadbeef"}]"#).unwrap();
+/// assert_eq!(label, "inline");
+/// assert_eq!(ops[0].bytes, vec![0xde, 0xad, 0xbe, 0xef]);
+/// assert_eq!(ops[0].offset, 2);
+/// ```
+pub fn parse_ops_file(src: &str) -> ForgeResult<(String, Vec<ModifyOp>)> {
+    let trimmed = src.trim_start();
+    let (label, text) = if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        ("inline".to_string(), src.to_string())
+    } else {
+        (
+            format!("file:{src}"),
+            fs::read_to_string(src).map_err(|e| ForgeError::Usage(format!("ops file {src}: {e}")))?,
+        )
+    };
+    let v = J::parse(&text).map_err(|e| ForgeError::Usage(format!("ops JSON: {e}")))?;
+    let items: Vec<J> = match &v {
+        J::Arr(a) => a.clone(),
+        J::Obj(pairs) => {
+            for (k, _) in pairs {
+                if k != "ops" && k != "schema" {
+                    return Err(ForgeError::Usage(format!("ops wrapper key {k:?} unknown (ops / schema only)")));
+                }
+            }
+            match v.get("ops") {
+                Some(J::Arr(a)) => a.clone(),
+                _ => return Err(ForgeError::Usage("ops object needs an \"ops\" array".into())),
+            }
+        }
+        _ => return Err(ForgeError::Usage("ops payload must be a JSON array or {ops: [...]}".into())),
+    };
+    if items.is_empty() {
+        return Err(ForgeError::Usage("ops payload is empty".into()));
+    }
+    let mut ops = Vec::with_capacity(items.len());
+    for (i, it) in items.iter().enumerate() {
+        let pairs = match it {
+            J::Obj(p) => p.clone(),
+            _ => return Err(ForgeError::Usage(format!("ops[{i}] must be an object"))),
+        };
+        let mut tensor: Option<String> = None;
+        let mut offset: u64 = 0;
+        let mut hex: Option<String> = None;
+        let mut file: Option<String> = None;
+        for (k, val) in pairs {
+            match k.as_str() {
+                "tensor" => tensor = Some(val.as_str().ok_or_else(|| ForgeError::Usage(format!("ops[{i}].tensor must be a string")))?.to_string()),
+                "offset" => offset = j_usize(&val)? as u64,
+                "bytes_hex" => hex = Some(val.as_str().ok_or_else(|| ForgeError::Usage(format!("ops[{i}].bytes_hex must be a string")))?.to_string()),
+                "bytes_file" => file = Some(val.as_str().ok_or_else(|| ForgeError::Usage(format!("ops[{i}].bytes_file must be a string")))?.to_string()),
+                other => return Err(ForgeError::Usage(format!("ops[{i}] key {other:?} unknown (tensor / offset / bytes_hex / bytes_file)"))),
+            }
+        }
+        let tensor = tensor.ok_or_else(|| ForgeError::Usage(format!("ops[{i}] needs a tensor name")))?;
+        let (bytes, source) = match (hex, file) {
+            (Some(h), None) => (parse_bytes_arg(&h)?, "hex".to_string()),
+            (None, Some(p)) => {
+                let b = fs::read(&p).map_err(|e| ForgeError::Usage(format!("ops[{i}] bytes_file {p}: {e}")))?;
+                (b, format!("file:{p}"))
+            }
+            (Some(_), Some(_)) => return Err(ForgeError::Usage(format!("ops[{i}] gives both bytes_hex and bytes_file"))),
+            (None, None) => return Err(ForgeError::Usage(format!("ops[{i}] needs bytes_hex or bytes_file"))),
+        };
+        if bytes.is_empty() {
+            return Err(ForgeError::Usage(format!("ops[{i}] byte source is empty")));
+        }
+        ops.push(ModifyOp { tensor, offset, bytes, source });
+    }
+    Ok((label, ops))
+}
+
+/// Reject ops whose [offset, offset+len) ranges overlap inside one tensor.
+/// Exact adjacency is allowed; any shared byte is refused up-front (no silent
+/// last-writer-wins).
+fn check_ops_overlap(ops: &[ModifyOp]) -> ForgeResult<()> {
+    let mut by_tensor: BTreeMap<&str, Vec<(u64, u64, usize)>> = BTreeMap::new();
+    for (i, o) in ops.iter().enumerate() {
+        by_tensor.entry(o.tensor.as_str()).or_default().push((o.offset, o.offset + o.bytes.len() as u64, i));
+    }
+    for (t, mut spans) in by_tensor {
+        spans.sort();
+        for w in spans.windows(2) {
+            if w[1].0 < w[0].1 {
+                return Err(ForgeError::Usage(format!(
+                    "ops[{}] and ops[{}] overlap in tensor {t}: [{}..{}) vs [{}..{}) -- split across journals or merge the ranges",
+                    w[0].2, w[1].2, w[0].0, w[0].1, w[1].0, w[1].1
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// MODIFY (batch): apply an ops-file through ONE gguf-mmap file journal --
+/// the answer to exp #14's "238 CLI calls per transfer is the friction". Ops
+/// are applied in file order (each its own PatchRecord, so undo replays them
+/// newest-first), overlapping ops in one tensor are refused BEFORE any byte
+/// moves, and the backup/undo semantics are exactly single [`modify_file`].
+pub fn modify_ops_file(gguf: &Path, ops: &[ModifyOp], journal_path: &Path, whole_sha: bool) -> ForgeResult<OpOutcome> {
+    if ops.is_empty() {
+        return Err(ForgeError::Usage("batch modify needs at least one op".into()));
+    }
+    check_ops_overlap(ops)?;
+    let (before_sha, size) = if whole_sha { sha256_file(gguf)? } else { (String::new(), fs::metadata(gguf).map_err(ForgeError::Io)?.len()) };
+    let g = GgufFile::open_rw(gguf).map_err(|e| ForgeError::Usage(format!("{}: {e} (modify needs a writable file)", gguf.display())))?;
+    if let Some(p) = journal_path.parent() {
+        if !p.as_os_str().is_empty() {
+            fs::create_dir_all(p).map_err(|e| ForgeError::Usage(format!("journal dir {}: {e}", p.display())))?;
+        }
+    }
+    let mut journal = Journal::open(journal_path)?;
+    let mut applied: Vec<J> = Vec::with_capacity(ops.len());
+    let mut touched: Vec<&str> = Vec::new();
+    let mut total_bytes = 0u64;
+    for (i, op) in ops.iter().enumerate() {
+        let t = g.tensor(&op.tensor).ok_or_else(|| ForgeError::Usage(format!("ops[{i}]: tensor {:?} not found in {}", op.tensor, gguf.display())))?.clone();
+        let tlen = t.byte_len().ok_or_else(|| ForgeError::Usage(format!("ops[{i}]: {}: unknown dtype code {}", op.tensor, t.dtype.code)))?;
+        if op.offset.checked_add(op.bytes.len() as u64).map(|e| e > tlen).unwrap_or(true) {
+            return Err(ForgeError::Usage(format!("ops[{i}]: {}: patch {} bytes at offset {} exceeds tensor length {tlen}", op.tensor, op.bytes.len(), op.offset)));
+        }
+        let rec = journal.patch(&g, &t, op.offset, &op.bytes)?;
+        if !touched.contains(&op.tensor.as_str()) {
+            touched.push(op.tensor.as_str());
+        }
+        total_bytes += op.bytes.len() as u64;
+        applied.push(J::obj(vec![
+            ("op".into(), J::num_u(i as u64)),
+            ("tensor".into(), J::Str(op.tensor.clone())),
+            ("offset_in_tensor".into(), J::num_u(op.offset)),
+            ("len".into(), J::num_u(op.bytes.len() as u64)),
+            ("bytes_source".into(), J::Str(op.source.clone())),
+            ("record".into(), record_json(&rec)),
+        ]));
+    }
+    if journal.verify(&g)? != 0 {
+        return Err(ForgeError::Gate("post-patch verify: bytes do not match the journal's after-digests".into()));
+    }
+    let warns = g.validate()?;
+    if !warns.is_empty() {
+        return Err(ForgeError::Gate(format!("post-patch validate warnings: {warns:?}")));
+    }
+    let records: Vec<J> = journal.records().iter().map(record_json).collect();
+    let (after_sha, out_size) = if whole_sha { sha256_file(gguf)? } else { (String::new(), size) };
+    let selection = J::obj(vec![
+        ("batch".into(), J::Bool(true)),
+        ("ops_count".into(), J::num_u(ops.len() as u64)),
+        ("tensors_touched".into(), J::Arr(touched.iter().map(|t| J::Str(t.to_string())).collect())),
+        ("total_bytes".into(), J::num_u(total_bytes)),
+        ("overlap_check".into(), J::Str("passed: no overlapping [offset, offset+len) ranges per tensor (adjacency allowed)".into())),
+        ("applied".into(), J::Arr(applied)),
+    ]);
+    let journalv = J::obj(vec![
+        ("method".into(), J::Str("file-journal-batch".into())),
+        ("reason".into(), J::Str("one pass, one journal: every op is its own PatchRecord in the SAME gguf-mmap journal (sha256 before/after + backup + undo), so a whole-model patch-set lands without 238 CLI invocations".into())),
+        ("journal_path".into(), J::Str(journal_path.display().to_string())),
+        ("backup_dir".into(), J::Str(format!("{}.d", journal_path.display()))),
+        ("records".into(), J::Arr(records)),
+        ("undo".into(), J::Str(format!("expert-forge undo {} --file {}", journal_path.display(), gguf.display()))),
+    ]);
+    let mut out_pairs: Vec<(String, J)> = vec![
+        ("path".to_string(), J::Str(gguf.display().to_string())),
+        ("size_bytes".to_string(), J::num_u(out_size)),
+        ("in_place".to_string(), J::Bool(true)),
+        ("verified".to_string(), J::Bool(true)),
+    ];
+    if whole_sha {
+        out_pairs.push(("sha256_before".to_string(), J::Str(before_sha.clone())));
+        out_pairs.push(("sha256".to_string(), J::Str(after_sha)));
+    } else {
+        out_pairs.push(("sha256".to_string(), J::Null));
+        out_pairs.push(("sha256_note".to_string(), J::Str("whole-file sha256 not computed (pass --sha; region digests are in the journal records)".into())));
+    }
+    let inputs = vec![J::obj(vec![
+        ("path".into(), J::Str(gguf.display().to_string())),
+        ("role".into(), J::Str("target (batch modify)".into())),
+        ("size_bytes".into(), J::num_u(size)),
+        ("sha256".into(), if whole_sha { J::Str(before_sha) } else { J::Null }),
+        ("architecture".into(), g.architecture().map(|s| J::Str(s.to_string())).unwrap_or(J::Null)),
+        ("tensor_count".into(), J::num_u(g.tensor_count() as u64)),
+    ])];
+    let honesty = vec![
+        format!("batch MODIFY edited {total_bytes} bytes across {} tensor(s) IN PLACE through one journal of {} record(s) -- undo restores byte-identically", touched.len(), ops.len()),
+        "ops are applied in file order and each op's original bytes are backed up BEFORE its write; overlapping ops in one tensor are refused up-front (no silent last-writer-wins)".into(),
+        "journal records share gguf-mmap's PatchRecord schema (target: file), so #13-style tapes and single-modify journals compose with this file".into(),
+    ];
+    Ok(OpOutcome { op: "modify", inputs, selection, output: J::Obj(out_pairs), journal: journalv, honesty })
+}
+
+/// Chunked byte-equality of two tensors (nothing sampled).
+fn tensors_bytes_equal(a: &GgufFile, at: &gguf_mmap::TensorInfo, b: &GgufFile, bt: &gguf_mmap::TensorInfo) -> ForgeResult<bool> {
+    let tlen = match at.byte_len() {
+        Some(n) => n,
+        None => return Err(ForgeError::Usage(format!("{}: unknown dtype", at.name))),
+    };
+    const CH: u64 = 8 << 20;
+    let mut off = 0u64;
+    while off < tlen {
+        let n = CH.min(tlen - off) as usize;
+        if a.read_tensor_chunk(at, off, n)? != b.read_tensor_chunk(bt, off, n)? {
+            return Ok(false);
+        }
+        off += n as u64;
+    }
+    Ok(true)
+}
+
+/// Chunked sha256 of one tensor's bytes.
+fn tensor_sha(g: &GgufFile, t: &gguf_mmap::TensorInfo) -> ForgeResult<String> {
+    use gguf_mmap::Sha256;
+    let tlen = match t.byte_len() {
+        Some(n) => n,
+        None => return Err(ForgeError::Usage(format!("{}: unknown dtype", t.name))),
+    };
+    const CH: usize = 8 << 20;
+    let mut h = Sha256::new();
+    let mut off = 0u64;
+    while off < tlen {
+        let n = CH.min((tlen - off) as usize);
+        h = h.update(&g.read_tensor_chunk(t, off, n)?);
+        off += n as u64;
+    }
+    Ok(h.finish_hex())
+}
+
+/// Default taskvec journal path: `<output>.taskvec.journal.jsonl`.
+pub fn taskvec_journal_path(output: &Path) -> PathBuf {
+    let mut s = output.as_os_str().to_os_string();
+    s.push(".taskvec.journal.jsonl");
+    PathBuf::from(s)
+}
+
+/// Default compose journal path: `<output>.compose.journal.jsonl`.
+pub fn compose_journal_path(output: &Path) -> PathBuf {
+    let mut s = output.as_os_str().to_os_string();
+    s.push(".compose.journal.jsonl");
+    PathBuf::from(s)
+}
+
+/// Per-dtype error/stats accumulator for the taskvec report block.
+struct DtypeAgg {
+    tag: &'static str,
+    tensors: usize,
+    blocks: u64,
+    elems: u64,
+    err_sum: f64,
+    err_max: f64,
+    abs_tgt_sum: f64,
+}
+
+impl DtypeAgg {
+    fn merge(&mut self, a: &Agg) {
+        self.blocks += a.blocks;
+        self.elems += a.elems;
+        self.err_sum += a.err_sum;
+        self.err_max = self.err_max.max(a.err_max);
+        self.abs_tgt_sum += a.abs_target_sum;
+    }
+    fn value(&self) -> J {
+        J::obj(vec![
+            ("tensors".into(), J::num_u(self.tensors as u64)),
+            ("blocks".into(), J::num_u(self.blocks)),
+            ("elems".into(), J::num_u(self.elems)),
+            ("err_mean_abs".into(), J::num_f(if self.elems > 0 { self.err_sum / self.elems as f64 } else { 0.0 })),
+            ("err_max_abs".into(), J::num_f(self.err_max)),
+            ("target_absmean".into(), J::num_f(if self.elems > 0 { self.abs_tgt_sum / self.elems as f64 } else { 0.0 })),
+            ("err_mean_relative".into(), J::num_f(if self.abs_tgt_sum > 0.0 { self.err_sum / self.abs_tgt_sum } else { 0.0 })),
+            ("note".into(), J::Str("err = |requantized-dequantized - f64 target| per element; zero on the lam=0/1 anchor paths by definition".into())),
+        ])
+    }
+}
+
+/// TASKVEC (0.3 headline): `output = base + lambda*(target - base)` computed
+/// per dequantized element and requantized onto the interpolated grid -- the
+/// native in-tool port of exp #14's numpy path (see [`crate::quant`]).
+///
+/// Census: every tensor present in both files is byte-compared (chunked, none
+/// sampled). Tensors whose dims/dtype differ are exit-2 (no elementwise
+/// meaning), as are differing tensors whose dtype has no exact dequant/requant
+/// path -- nothing is ever approximated silently. `tensors`/`layers` restrict
+/// which DIFFERING tensors move (the rest stay at base and are reported as
+/// `tensors_filtered_out`).
+///
+/// Mechanics: the base container is repacked to `output` (gguf-mmap's `.part`
+/// + reopen-validate gate), then every changed tensor lands as ONE journaled
+/// PatchRecord (undoable). At lambda==1.0 every rebuilt tensor MUST equal the
+/// target's bytes (digest-checked per tensor); any mismatch is a gate failure
+/// -- a task vector that is not the target at full strength is never shipped.
+pub fn taskvec_file(
+    base: &Path,
+    target: &Path,
+    output: &Path,
+    lambda: f64,
+    tensors: &[String],
+    layers: &[usize],
+    max_staging_bytes: u64,
+) -> ForgeResult<OpOutcome> {
+    if !lambda.is_finite() {
+        return Err(ForgeError::Usage(format!("--lambda must be finite, got {lambda}")));
+    }
+    let bg = GgufFile::open(base)?;
+    let tg = GgufFile::open(target)?;
+    let (base_sha, base_size) = sha256_file(base)?;
+    let (target_sha, target_size) = sha256_file(target)?;
+    let tmap: BTreeMap<&str, &gguf_mmap::TensorInfo> = tg.tensors().iter().map(|t| (t.name.as_str(), t)).collect();
+    let bmap: BTreeMap<&str, &gguf_mmap::TensorInfo> = bg.tensors().iter().map(|t| (t.name.as_str(), t)).collect();
+    let only_base: Vec<&str> = bmap.keys().copied().filter(|n| !tmap.contains_key(n)).collect();
+    let only_target: Vec<&str> = tmap.keys().copied().filter(|n| !bmap.contains_key(n)).collect();
+    if !only_base.is_empty() || !only_target.is_empty() {
+        return Err(ForgeError::Usage(format!(
+            "tensor sets differ (task arithmetic needs identical directories): only-in-base {:?}, only-in-target {:?}",
+            only_base.iter().take(10).collect::<Vec<_>>(),
+            only_target.iter().take(10).collect::<Vec<_>>()
+        )));
+    }
+    if !tensors.is_empty() {
+        for n in tensors {
+            if !bmap.contains_key(n.as_str()) {
+                return Err(ForgeError::Usage(format!("--tensors: {n:?} not in base")));
+            }
+        }
+    }
+    let layer_pref: Vec<String> = layers.iter().map(|l| format!("blk.{l}.")).collect();
+    for p in &layer_pref {
+        if !bg.tensors().iter().any(|t| t.name.starts_with(p.as_str())) {
+            return Err(ForgeError::Usage(format!("--layer: no tensor starts with {p:?} in base")));
+        }
+    }
+    let in_filter = |name: &str| -> bool {
+        (tensors.is_empty() || tensors.iter().any(|t| t == name))
+            && (layer_pref.is_empty() || layer_pref.iter().any(|p| name.starts_with(p.as_str())))
+    };
+
+    let mut differing: Vec<(&gguf_mmap::TensorInfo, QKind)> = Vec::new();
+    let mut layout_mismatch: Vec<String> = Vec::new();
+    let mut unsupported: Vec<String> = Vec::new();
+    let mut identical = 0usize;
+    let mut filtered_out = 0usize;
+    for bt in bg.tensors() {
+        let tt = tmap[bt.name.as_str()];
+        if bt.dims != tt.dims || bt.dtype.code != tt.dtype.code {
+            layout_mismatch.push(format!("{}: base {:?} dtype {} vs target {:?} dtype {}", bt.name, bt.dims, bt.dtype, tt.dims, tt.dtype));
+            continue;
+        }
+        if bt.byte_len().is_none() {
+            layout_mismatch.push(format!("{}: unknown dtype code {} (no size traits)", bt.name, bt.dtype.code));
+            continue;
+        }
+        if !tensors_bytes_equal(&bg, bt, &tg, tt)? {
+            if !in_filter(&bt.name) {
+                filtered_out += 1;
+                continue;
+            }
+            match quant::kind_of(bt.dtype) {
+                Some(k) => {
+                    let bl = k.block_bytes() as u64;
+                    if bt.byte_len().map(|n| n % bl != 0).unwrap_or(true) {
+                        unsupported.push(format!("{}: {} bytes is not a whole number of {bl}-byte {} blocks (ragged tail refused, not approximated)", bt.name, bt.byte_len().unwrap_or(0), k.tag()));
+                    } else {
+                        differing.push((bt, k));
+                    }
+                }
+                None => unsupported.push(format!("{}: dtype {} has no exact dequant/requant path in 0.3.0 (supported: f32 f16 bf16 q4_0 q4_1 q5_0 q5_1 q8_0 q4_K q5_K q6_K) -- refusing rather than approximating", bt.name, bt.dtype)),
+            }
+        } else {
+            identical += 1;
+        }
+    }
+    if !layout_mismatch.is_empty() {
+        return Err(ForgeError::Usage(format!(
+            "layout mismatch (dims/dtype must match per tensor): {}",
+            layout_mismatch.iter().take(10).cloned().collect::<Vec<_>>().join(" | ")
+        )));
+    }
+    if !unsupported.is_empty() {
+        return Err(ForgeError::Usage(format!(
+            "unsupported dtype in changed tensors ({} total): {}",
+            unsupported.len(),
+            unsupported.iter().take(10).cloned().collect::<Vec<_>>().join(" | ")
+        )));
+    }
+    if differing.is_empty() {
+        return Err(ForgeError::Usage(if filtered_out > 0 { "no differing tensors left after the --tensors/--layer filter".into() } else { "base and target tensors are byte-identical -- nothing to compose".into() }));
+    }
+    let max_tensor = differing.iter().map(|(t, _)| t.byte_len().unwrap_or(0)).max().unwrap_or(0);
+    if max_staging_bytes > 0 && max_tensor > max_staging_bytes {
+        return Err(ForgeError::Refused(format!(
+            "taskvec stages one tensor at a time; the largest differing tensor is {} MiB > --max-replace-mib {} (raise deliberately)",
+            max_tensor / (1 << 20),
+            max_staging_bytes / (1 << 20)
+        )));
+    }
+
+    let surgery = format!(
+        "taskvec: base + {lambda}*(target-base) on {} of {} tensors ({identical} byte-identical); base sha {base_sha}, target sha {target_sha}",
+        differing.len(),
+        bg.tensor_count()
+    );
+    let mut set_metadata: Vec<(String, Value)> = Vec::new();
+    provenance_meta(&mut set_metadata, "taskvec", &surgery, &[base_sha.clone(), target_sha.clone()]);
+    let rep = bg.repack(output, &RepackEdits { set_metadata, ..Default::default() })?;
+    let jpath = taskvec_journal_path(output);
+    if let Some(p) = jpath.parent() {
+        if !p.as_os_str().is_empty() {
+            fs::create_dir_all(p).map_err(|e| ForgeError::Usage(format!("journal dir {}: {e}", p.display())))?;
+        }
+    }
+    let og = GgufFile::open_rw(output)?;
+    let mut journal = Journal::open(&jpath)?;
+    let mut dtype_aggs: BTreeMap<&'static str, DtypeAgg> = BTreeMap::new();
+    let mut rows: Vec<J> = Vec::new();
+    let mut exact_count = 0usize;
+    let mut exact_mismatch: Vec<String> = Vec::new();
+    let anchor: Option<&str> = if lambda == 1.0 { Some("target") } else if lambda == 0.0 { Some("base") } else { None };
+    let mut staged_bytes = 0u64;
+    for (bt, kind) in &differing {
+        let tt = tmap[bt.name.as_str()];
+        let ot = og.tensor(&bt.name).ok_or_else(|| ForgeError::Gate(format!("repacked output lost tensor {}", bt.name)))?.clone();
+        let tlen = bt.byte_len().unwrap_or(0) as usize;
+        let mut out = vec![0u8; tlen];
+        let bl = kind.block_bytes();
+        let chunk = (65536usize * bl).min(tlen.max(1));
+        let mut agg = Agg::default();
+        let mut off = 0usize;
+        while off < tlen {
+            let n = chunk.min(tlen - off);
+            let ab = bg.read_tensor_chunk(bt, off as u64, n)?;
+            let tb = tg.read_tensor_chunk(tt, off as u64, n)?;
+            agg.merge(&quant::task_vec(*kind, &ab, &tb, lambda, &mut out[off..off + n]).map_err(ForgeError::Usage)?);
+            off += n;
+        }
+        let out_sha = gguf_mmap::sha256_hex(&out);
+        if let Some(which) = anchor {
+            let ref_sha = if which == "target" { tensor_sha(&tg, tt)? } else { tensor_sha(&bg, bt)? };
+            if out_sha == ref_sha {
+                exact_count += 1;
+            } else {
+                exact_mismatch.push(format!("{}: rebuilt {out_sha} != {which} {ref_sha}", bt.name));
+            }
+        }
+        let rec = journal.patch(&og, &ot, 0, &out)?;
+        if rec.sha256_after != out_sha {
+            return Err(ForgeError::Gate(format!("journal digest disagreement on {}: {} vs {}", bt.name, rec.sha256_after, out_sha)));
+        }
+        staged_bytes += tlen as u64;
+        let e = dtype_aggs.entry(kind.tag()).or_insert_with(|| DtypeAgg { tag: kind.tag(), tensors: 0, blocks: 0, elems: 0, err_sum: 0.0, err_max: 0.0, abs_tgt_sum: 0.0 });
+        e.tensors += 1;
+        e.merge(&agg);
+        rows.push(J::obj(vec![
+            ("name".into(), J::Str(bt.name.clone())),
+            ("dtype".into(), J::Str(kind.tag().to_string())),
+            ("byte_len".into(), J::num_u(tlen as u64)),
+            ("blocks".into(), J::num_u(agg.blocks)),
+            ("err_mean_abs".into(), J::num_f(if agg.elems > 0 { agg.err_sum / agg.elems as f64 } else { 0.0 })),
+            ("err_max_abs".into(), J::num_f(agg.err_max)),
+            ("sha256_written".into(), J::Str(out_sha)),
+        ]));
+    }
+    if !exact_mismatch.is_empty() {
+        return Err(ForgeError::Gate(format!(
+            "lambda={lambda} exactness violated on {} tensor(s) -- a task vector at lambda=1 that is not byte-identical to the target is never shipped: {} (output {} carries the pure-base repack; its taskvec journal is undoable)",
+            exact_mismatch.len(),
+            exact_mismatch.iter().take(10).cloned().collect::<Vec<_>>().join(" | "),
+            output.display()
+        )));
+    }
+    if journal.verify(&og)? != 0 {
+        return Err(ForgeError::Gate("post-patch journal verify: regions do not match their after-digests".into()));
+    }
+    let warns = og.validate()?;
+    if !warns.is_empty() {
+        return Err(ForgeError::Gate(format!("post-patch validate warnings: {warns:?}")));
+    }
+    let (out_sha, out_size) = sha256_file(output)?;
+    let dtype_block: Vec<(String, J)> = dtype_aggs.values().map(|d| (d.tag.to_string(), d.value())).collect();
+    let selection = J::obj(vec![
+        ("lambda".into(), J::num_f(lambda)),
+        ("lambda_anchor".into(), J::Str(match anchor {
+            Some("target") => "lambda=1.0 anchor: target bytes emitted byte-for-byte (exp #14 definition anchor; the non-shortcut requant is proven nibble-exact in tests)".into(),
+            Some(_) => "lambda=0.0 anchor: base bytes emitted byte-for-byte".into(),
+            None => "full interpolation: f16 scale blend, f64 elementwise target, round-half-even nearest requant (#14 numpy port)".into(),
+        })),
+        ("tensors_total".into(), J::num_u(bg.tensor_count() as u64)),
+        ("tensors_changed".into(), J::num_u(differing.len() as u64)),
+        ("tensors_identical".into(), J::num_u(identical as u64)),
+        ("tensors_filtered_out".into(), J::num_u(filtered_out as u64)),
+        ("filters".into(), J::obj(vec![
+            ("tensors".into(), J::Arr(tensors.iter().map(|s| J::Str(s.clone())).collect())),
+            ("layers".into(), J::Arr(layers.iter().map(|l| J::num_u(*l as u64)).collect())),
+        ])),
+        ("exactness_at_lambda1".into(), J::obj(vec![
+            ("applied".into(), J::Bool(anchor == Some("target"))),
+            ("tensors_checked".into(), J::num_u(if anchor == Some("target") { differing.len() } else { 0 } as u64)),
+            ("tensors_exact".into(), J::num_u(if anchor == Some("target") { exact_count } else { 0 } as u64)),
+            ("mismatched_tensors".into(), J::Arr(vec![])),
+            ("note".into(), J::Str(if anchor == Some("target") { "every changed tensor's rebuilt bytes equal the target tensor's bytes (digest-checked per tensor); identical tensors were already equal".into() } else { "lambda=1.0 exactness is only asserted at lambda=1.0; lambda=0.0 checks base equality instead".into() })),
+        ])),
+        ("tensors".into(), J::Arr(rows)),
+        ("requant_error_by_dtype".into(), J::Obj(dtype_block)),
+        ("staged_bytes_total".into(), J::num_u(staged_bytes)),
+    ]);
+    let journalv = J::obj(vec![
+        ("method".into(), J::Str("repack + file-journal patch".into())),
+        ("reason".into(), J::Str("base container restreamed through gguf-mmap's repack .part gate; every task-arithmetic tensor lands as ONE PatchRecord in the output journal (modify/glue schema family), so the whole vector is undoable back to the pure-base repack".into())),
+        ("gguf_repack".into(), J::parse(&rep.to_json()).map_err(|e| ForgeError::Witness(format!("repack report parse: {e}")))?),
+        ("patch_journal".into(), J::obj(vec![
+            ("path".into(), J::Str(jpath.display().to_string())),
+            ("backup_dir".into(), J::Str(format!("{}.d", jpath.display()))),
+            ("records".into(), J::Arr(journal.records().iter().map(record_json).collect())),
+            ("undo".into(), J::Str(format!("expert-forge undo {} --file {}", jpath.display(), output.display()))),
+        ])),
+    ]);
+    let output_obj = J::obj(vec![
+        ("path".into(), J::Str(output.display().to_string())),
+        ("size_bytes".into(), J::num_u(out_size)),
+        ("sha256".into(), J::Str(out_sha)),
+        ("tensor_count".into(), J::num_u(og.tensor_count() as u64)),
+        ("verified".into(), J::Bool(true)),
+    ]);
+    let inputs = vec![
+        J::obj(vec![
+            ("path".into(), J::Str(base.display().to_string())),
+            ("role".into(), J::Str("base (A)".into())),
+            ("size_bytes".into(), J::num_u(base_size)),
+            ("sha256".into(), J::Str(base_sha)),
+            ("architecture".into(), bg.architecture().map(|s| J::Str(s.to_string())).unwrap_or(J::Null)),
+            ("tensor_count".into(), J::num_u(bg.tensor_count() as u64)),
+        ]),
+        J::obj(vec![
+            ("path".into(), J::Str(target.display().to_string())),
+            ("role".into(), J::Str("target (B)".into())),
+            ("size_bytes".into(), J::num_u(target_size)),
+            ("sha256".into(), J::Str(target_sha)),
+            ("architecture".into(), tg.architecture().map(|s| J::Str(s.to_string())).unwrap_or(J::Null)),
+            ("tensor_count".into(), J::num_u(tg.tensor_count() as u64)),
+        ]),
+    ];
+    let mut honesty = base_honesty();
+    honesty.push("census is exact: every tensor byte-compared in chunks (nothing sampled); layout mismatches and unimplementable dtypes are exit-2 refusals, never silent skips".into());
+    honesty.push(format!("output container is BASE's (header/metadata from base; {surgery}); the vector lives in tensor data only -- label bytes are not patched (per exp #14)"));
+    honesty.push("per-dtype err = |requantized-dequantized - f64 target| (the requant cost of the grid, NOT model distance); worked example #14: lambda=0.5 q4_0 mean 4.3e-5 ~= 0.34% of mean weight magnitude, lambda=1.0 byte-exact 238/238".into());
+    if anchor.is_some() {
+        honesty.push("lambda anchor path active: bytes emitted by the 0/1 copy anchor (exact by definition), so error stats are zero by definition on this path".into());
+    }
+    Ok(OpOutcome { op: "taskvec", inputs, selection, output: output_obj, journal: journalv, honesty })
+}
+
+/// COMPOSE (0.3): consume a `weight-diff/v1` 0.2.0 report and make BASE's
+/// listed tensors equal the donor's -- expert-transplant BY REPORT. Content
+/// anchored: base's whole-file sha256 MUST equal the report's `a_sha256` and
+/// the b-file's sha MUST equal its `b_sha256` (exactly the digest fields
+/// weight-diff 0.2.0 added; the 0.2 deferral of this verb is resolved).
+///
+/// This applies weight-diff's CENSUS (the per-tensor bytes-differ list): the
+/// listed tensors are copied from the b-file, journal + gate like glue. It is
+/// NOT arithmetic -- task arithmetic is [`taskvec_file`]. Only `bytes_differ`
+/// tensors transplant; shape/dtype/only_a/only_b statuses are refused (those
+/// need the structural surgery verbs).
+pub fn compose_file(base: &Path, report_path: &Path, output: &Path) -> ForgeResult<OpOutcome> {
+    let rtext = fs::read_to_string(report_path).map_err(|e| ForgeError::Usage(format!("report {}: {e}", report_path.display())))?;
+    let rv = J::parse(&rtext).map_err(|e| ForgeError::Usage(format!("weight-diff report JSON: {e}")))?;
+    if rv.get("schema").and_then(|v| v.as_str()) != Some("weight-diff/v1") {
+        return Err(ForgeError::Usage(format!("report schema must be weight-diff/v1, got {:?}", rv.get("schema").and_then(|v| v.as_str()))));
+    }
+    let report_sha = gguf_mmap::sha256_hex(rtext.as_bytes());
+    let need_anchor = |slot: &str| -> ForgeResult<String> {
+        rv.get(slot)
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| ForgeError::Usage(format!("report {slot} is null/missing -- meta-only reports carry no content anchor; rerun weight-diff --json without --meta-only")))
+    };
+    let a_expect = need_anchor("a_sha256")?;
+    let b_expect = need_anchor("b_sha256")?;
+    let (a_actual, a_size) = sha256_file(base)?;
+    if a_actual != a_expect {
+        return Err(ForgeError::Usage(format!(
+            "content anchor mismatch: base {} sha256 {a_actual} != report a_sha256 {a_expect} -- this report was computed against different content",
+            base.display()
+        )));
+    }
+    let b_path = PathBuf::from(rv.get("b").and_then(|v| v.as_str()).ok_or_else(|| ForgeError::Usage("report b path missing".to_string()))?);
+    if !b_path.exists() {
+        return Err(ForgeError::Usage(format!("report's b-file {} does not exist", b_path.display())));
+    }
+    let (b_actual, b_size) = sha256_file(&b_path)?;
+    if b_actual != b_expect {
+        return Err(ForgeError::Usage(format!("content anchor mismatch: donor {} sha256 {b_actual} != report b_sha256 {b_expect}", b_path.display())));
+    }
+    let bg = GgufFile::open(base)?;
+    let dg = GgufFile::open(&b_path)?;
+    let rows = match rv.get("tensors") {
+        Some(J::Arr(a)) => a.clone(),
+        _ => return Err(ForgeError::Usage("report tensors must be an array".into())),
+    };
+    let mut transplant: Vec<(String, Option<String>)> = Vec::new();
+    let mut equal_skipped = 0usize;
+    let mut structural: Vec<String> = Vec::new();
+    for row in &rows {
+        let name = row.get("name").and_then(|v| v.as_str()).ok_or_else(|| ForgeError::Usage("report tensor row missing name".into()))?.to_string();
+        let status = row.get("status").and_then(|v| v.as_str()).unwrap_or("?").to_string();
+        match status.as_str() {
+            "equal" => equal_skipped += 1,
+            "bytes_differ" => transplant.push((name, row.get("sha256_b").and_then(|v| v.as_str()).map(|s| s.to_string()))),
+            other => structural.push(format!("{name}: {other}")),
+        }
+    }
+    if !structural.is_empty() {
+        return Err(ForgeError::Usage(format!(
+            "report lists structural differences compose cannot apply ({}): {} -- compose replaces same-shape tensor bytes; shapes/dtypes/exclusives need the surgery verbs",
+            structural.len(),
+            structural.iter().take(10).cloned().collect::<Vec<_>>().join(" | ")
+        )));
+    }
+    if transplant.is_empty() {
+        return Err(ForgeError::Usage("report lists no bytes_differ tensors -- nothing to compose".into()));
+    }
+    for (name, _) in &transplant {
+        let bt = bg.tensor(name).ok_or_else(|| ForgeError::Usage(format!("tensor {name:?} not in base")))?;
+        let dt = dg.tensor(name).ok_or_else(|| ForgeError::Usage(format!("tensor {name:?} not in donor")))?;
+        if bt.dims != dt.dims || bt.dtype.code != dt.dtype.code {
+            return Err(ForgeError::Usage(format!("tensor {name:?}: base {:?} {} vs donor {:?} {}", bt.dims, bt.dtype, dt.dims, dt.dtype)));
+        }
+    }
+    let surgery = format!("compose: {} tensors from donor {} (sha {b_actual}) per weight-diff report {} (report sha {report_sha})", transplant.len(), b_path.display(), report_path.display());
+    let mut set_metadata: Vec<(String, Value)> = Vec::new();
+    provenance_meta(&mut set_metadata, "compose", &surgery, &[a_actual.clone(), b_actual.clone()]);
+    let rep = bg.repack(output, &RepackEdits { set_metadata, ..Default::default() })?;
+    let jpath = compose_journal_path(output);
+    if let Some(p) = jpath.parent() {
+        if !p.as_os_str().is_empty() {
+            fs::create_dir_all(p).map_err(|e| ForgeError::Usage(format!("journal dir {}: {e}", p.display())))?;
+        }
+    }
+    let og = GgufFile::open_rw(output)?;
+    let mut journal = Journal::open(&jpath)?;
+    let mut rows_out: Vec<J> = Vec::new();
+    let mut total_bytes = 0u64;
+    for (name, sha_b) in &transplant {
+        let ot = og.tensor(name).ok_or_else(|| ForgeError::Gate(format!("repacked output lost tensor {name}")))?.clone();
+        let dt = dg.tensor(name).expect("checked").clone();
+        let tlen = dt.byte_len().ok_or_else(|| ForgeError::Usage(format!("{name}: unknown dtype")))? as usize;
+        let mut off = 0usize;
+        const CH: usize = 8 << 20;
+        let mut acc = gguf_mmap::Sha256::new();
+        while off < tlen {
+            let n = CH.min(tlen - off);
+            let bytes = dg.read_tensor_chunk(&dt, off as u64, n)?;
+            acc = acc.update(&bytes);
+            journal.patch(&og, &ot, off as u64, &bytes)?;
+            off += n;
+        }
+        let got = acc.finish_hex();
+        if let Some(want) = sha_b {
+            if *want != got {
+                return Err(ForgeError::Gate(format!("tensor {name}: donor read {got} != report sha256_b {want}")));
+            }
+        }
+        total_bytes += tlen as u64;
+        rows_out.push(J::obj(vec![
+            ("name".into(), J::Str(name.clone())),
+            ("byte_len".into(), J::num_u(tlen as u64)),
+            ("sha256_b_expected".into(), sha_b.as_ref().map(|s| J::Str(s.clone())).unwrap_or(J::Null)),
+            ("sha256_applied".into(), J::Str(got)),
+            ("digest_anchor".into(), J::Bool(sha_b.is_some())),
+        ]));
+    }
+    if journal.verify(&og)? != 0 {
+        return Err(ForgeError::Gate("post-patch journal verify: regions do not match their after-digests".into()));
+    }
+    let warns = og.validate()?;
+    if !warns.is_empty() {
+        return Err(ForgeError::Gate(format!("post-patch validate warnings: {warns:?}")));
+    }
+    let (out_sha, out_size) = sha256_file(output)?;
+    let selection = J::obj(vec![
+        ("report_path".into(), J::Str(report_path.display().to_string())),
+        ("report_sha256".into(), J::Str(report_sha.clone())),
+        ("anchors".into(), J::obj(vec![
+            ("a_sha256_report".into(), J::Str(a_expect)),
+            ("a_sha256_actual".into(), J::Str(a_actual.clone())),
+            ("a_match".into(), J::Bool(true)),
+            ("b_sha256_report".into(), J::Str(b_expect)),
+            ("b_sha256_actual".into(), J::Str(b_actual.clone())),
+            ("b_match".into(), J::Bool(true)),
+            ("note".into(), J::Str("whole-file digest anchors (weight-diff 0.2.0 fields): compose refuses unless BOTH files match the report byte-for-byte".into())),
+        ])),
+        ("tensors_transplanted".into(), J::num_u(transplant.len() as u64)),
+        ("tensors_skipped_equal".into(), J::num_u(equal_skipped as u64)),
+        ("total_bytes".into(), J::num_u(total_bytes)),
+        ("tensors".into(), J::Arr(rows_out)),
+        ("census_note".into(), J::Str("this verb applies weight-diff's CENSUS (which tensors differ) -- listed tensors are copied from the donor; per-tensor arithmetic is the taskvec verb".into())),
+    ]);
+    let journalv = J::obj(vec![
+        ("method".into(), J::Str("repack + file-journal patch".into())),
+        ("reason".into(), J::Str("base restreamed through the repack gate; each transplanted tensor lands through the compose journal as PatchRecords (chunked for big tensors), undoable to the pure-base repack".into())),
+        ("gguf_repack".into(), J::parse(&rep.to_json()).map_err(|e| ForgeError::Witness(format!("repack report parse: {e}")))?),
+        ("patch_journal".into(), J::obj(vec![
+            ("path".into(), J::Str(jpath.display().to_string())),
+            ("backup_dir".into(), J::Str(format!("{}.d", jpath.display()))),
+            ("records".into(), J::Arr(journal.records().iter().map(record_json).collect())),
+            ("undo".into(), J::Str(format!("expert-forge undo {} --file {}", jpath.display(), output.display()))),
+        ])),
+    ]);
+    let output_obj = J::obj(vec![
+        ("path".into(), J::Str(output.display().to_string())),
+        ("size_bytes".into(), J::num_u(out_size)),
+        ("sha256".into(), J::Str(out_sha)),
+        ("tensor_count".into(), J::num_u(og.tensor_count() as u64)),
+        ("verified".into(), J::Bool(true)),
+    ]);
+    let inputs = vec![
+        J::obj(vec![
+            ("path".into(), J::Str(base.display().to_string())),
+            ("role".into(), J::Str("a (base)".into())),
+            ("size_bytes".into(), J::num_u(a_size)),
+            ("sha256".into(), J::Str(a_actual)),
+            ("architecture".into(), bg.architecture().map(|s| J::Str(s.to_string())).unwrap_or(J::Null)),
+        ]),
+        J::obj(vec![
+            ("path".into(), J::Str(b_path.display().to_string())),
+            ("role".into(), J::Str("b (donor)".into())),
+            ("size_bytes".into(), J::num_u(b_size)),
+            ("sha256".into(), J::Str(b_actual)),
+            ("architecture".into(), dg.architecture().map(|s| J::Str(s.to_string())).unwrap_or(J::Null)),
+        ]),
+        J::obj(vec![
+            ("path".into(), J::Str(report_path.display().to_string())),
+            ("role".into(), J::Str("weight-diff/v1 report".into())),
+            ("sha256".into(), J::Str(report_sha.clone())),
+        ]),
+    ];
+    let mut honesty = base_honesty();
+    honesty.push("COMPOSE composes weight-diff's CENSUS, not arithmetic: listed tensors are transplanted byte-for-byte from the donor (digest-verified against the report's per-tensor sha256_b when present); A + (B - A) arithmetic is taskvec".into());
+    honesty.push("content-anchored end to end: whole-file a_sha256/b_sha256 verified before any write; a report whose anchors do not match the files on disk is exit-2 (the digest fields weight-diff 0.2.0 added are the point)".into());
+    honesty.push(format!("report parsed BY HAND from the stable weight-diff/v1 schema -- no weight-diff crate dependency (expert-forge stays zero-third-party beyond gguf-mmap/fleet-cell)"));
+    Ok(OpOutcome { op: "compose", inputs, selection, output: output_obj, journal: journalv, honesty })
 }

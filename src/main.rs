@@ -32,7 +32,28 @@ USAGE:
   expert-forge prune     FILE.gguf --rosters FILE|JSON [--absent untouched|flat] [-o OUT.gguf] [common]
   expert-forge glue      BASE.gguf DONOR.gguf --expert E [--from-donor] [--stage-bytes] -o OUT.gguf [common]
   expert-forge modify    FILE.gguf --tensor NAME --offset O --bytes HEX|@FILE [--backup DIR] [--journal PATH] [--sha] [common]
+  expert-forge modify    FILE.gguf --ops OPS.json [--backup DIR] [--journal PATH] [--sha] [common]
   expert-forge undo      JOURNAL [--file FILE.gguf] [--sha] [common]
+  expert-forge taskvec   BASE.gguf TARGET.gguf --lambda L [-o OUT.gguf] [--tensors NAME,...] [--layer N] [common]
+  expert-forge compose   BASE.gguf REPORT.json -o OUT.gguf [common]
+
+TASKVEC (0.3 headline): output = BASE + lambda*(TARGET-BASE) per dequantized
+element, requantized onto the interpolated grid (exp #14's math in-tool).
+Supported dtypes: f32 f16 bf16 q4_0 q4_1 q5_0 q5_1 q8_0 q4_K q5_K q6_K —
+anything else in a changed tensor is refused (exit 2), never approximated.
+lambda=1.0 rebuilds target bytes EXACTLY (asserted per tensor); lambda=0.0
+rebuilds base. --tensors/--layer restrict which differing tensors move.
+
+OPS-FILE (--ops): JSON array (or object with an ops key) of
+  { tensor: NAME, offset: N?, bytes_hex: HEX | bytes_file: PATH }
+applied in ONE pass through ONE journal; overlapping ranges in one tensor are
+refused up-front. This is the batch answer to exp #14's 238-call friction.
+
+COMPOSE: consumes a weight-diff/v1 0.2.0 report (weight-diff --json). base's
+whole-file sha256 MUST equal the report a_sha256 and the b-file's sha MUST
+equal b_sha256 (exit 2 otherwise). Transplants the report's bytes_differ
+tensors from the donor (census composition; arithmetic = taskvec). --lambda
+defaults to 1.0 (full strength) when omitted.
 
 IN-PLACE VERBS (modify/undo): no -o; the input file is patched/restored through
 the gguf-mmap file journal (PatchRecord schema family — same as experiment #13's
@@ -97,6 +118,10 @@ struct Opts {
     layer: Option<usize>,
     stage_bytes: bool,
     tensor: Option<String>,
+    lambda: Option<f64>,
+    ops: Option<String>,
+    tensors: Vec<String>,
+    layers: Vec<usize>,
     offset: Option<u64>,
     bytes: Option<String>,
     backup: Option<String>,
@@ -152,7 +177,7 @@ fn parse_opts(argv: &[String]) -> Result<Opts, String> {
             }};
         }
         match a.as_str() {
-            "inventory" | "extract" | "prune" | "glue" | "modify" | "undo" if o.cmd.is_empty() => o.cmd = a,
+            "inventory" | "extract" | "prune" | "glue" | "modify" | "undo" | "taskvec" | "compose" if o.cmd.is_empty() => o.cmd = a,
             "-o" | "--output" => o.output = Some(getv!(a)),
             "--expert" => parse_experts(&getv!(a), &mut o.experts)?,
             "--keep-top" => o.keep_top = Some(getv!(a).parse().map_err(|_| "bad --keep-top".to_string())?),
@@ -173,9 +198,22 @@ fn parse_opts(argv: &[String]) -> Result<Opts, String> {
             "--from-donor" => o.from_donor = true,
             "--rosters" => o.rosters = Some(getv!(a)),
             "--absent" => { let v = getv!(a); if !matches!(v.as_str(), "untouched" | "flat") { return Err(format!("--absent must be untouched|flat, got {v:?}")); } o.absent = Some(v); }
-            "--layer" => o.layer = Some(getv!(a).parse().map_err(|_| "bad --layer".to_string())?),
+            "--layer" => {
+                let l: usize = getv!(a).parse().map_err(|_| "bad --layer".to_string())?;
+                o.layer = Some(l);
+                o.layers.push(l);
+            }
             "--stage-bytes" => o.stage_bytes = true,
             "--tensor" => o.tensor = Some(getv!(a)),
+            "--tensors" => o.tensors.extend(getv!(a).split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty())),
+            "--lambda" => o.lambda = Some({
+                let v: f64 = getv!(a).parse().map_err(|_| "bad --lambda (finite number)".to_string())?;
+                if !v.is_finite() {
+                    return Err("--lambda must be finite".to_string());
+                }
+                v
+            }),
+            "--ops" => o.ops = Some(getv!(a)),
             "--offset" => o.offset = Some(getv!(a).parse().map_err(|_| "bad --offset (bytes, integer)".to_string())?),
             "--bytes" => o.bytes = Some(getv!(a)),
             "--backup" => o.backup = Some(getv!(a)),
@@ -221,7 +259,7 @@ fn run(argv: &[String]) -> RunResult {
     }
     let o = parse_opts(argv).map_err(|e| err("cli", format!("{e}\n{}", usage())))?;
     if o.cmd.is_empty() {
-        return Err(err("cli", format!("no subcommand (expected inventory|extract|prune|glue|modify|undo)\n{}", usage())));
+        return Err(err("cli", format!("no subcommand (expected inventory|extract|prune|glue|modify|undo|taskvec|compose)\n{}", usage())));
     }
     if o.energy && !report::is_energy_inner() {
         return run_energy_outer(argv, &o);
@@ -238,6 +276,8 @@ fn run(argv: &[String]) -> RunResult {
         "glue" => cmd_glue(&o, argv, inner_witness_suppressed),
         "modify" => cmd_modify(&o, argv, inner_witness_suppressed),
         "undo" => cmd_undo(&o, argv, inner_witness_suppressed),
+        "taskvec" => cmd_taskvec(&o, argv, inner_witness_suppressed),
+        "compose" => cmd_compose(&o, argv, inner_witness_suppressed),
         other => Err(err(other, "unreachable")),
     }
 }
@@ -374,6 +414,20 @@ fn result_line(op: &str, outcome: &OpOutcome, rp: Option<&Path>, cell_note: &str
     let u = |v: &J, k: &str| v.get(k).and_then(|x| x.as_u64());
     if op == "modify" || op == "undo" {
         let journal = outcome.journal.get("journal_path").and_then(|v| v.as_str()).unwrap_or("?");
+        if op == "modify" && sel.get("ops_count").is_some() {
+            let verified = matches!(out.get("verified"), Some(J::Bool(true)));
+            return format!(
+                "RESULT status=ok op=modify batch=true ops={} tensors={} bytes={} journal={} verified={} report={}{}{}",
+                u(sel, "ops_count").unwrap_or(0),
+                sel.get("tensors_touched").and_then(|v| match v { J::Arr(a) => Some(a.len()), _ => None }).unwrap_or(0),
+                u(sel, "total_bytes").unwrap_or(0),
+                journal,
+                verified,
+                rp.map(|p| p.display().to_string()).unwrap_or_else(|| "-".into()),
+                cell_note,
+                tape_note,
+            );
+        }
         let scope = if op == "modify" {
             format!("{}@{}+{}", s(sel, "tensor"), u(sel, "offset_in_tensor").unwrap_or(0), u(sel, "len").unwrap_or(0))
         } else {
@@ -383,6 +437,35 @@ fn result_line(op: &str, outcome: &OpOutcome, rp: Option<&Path>, cell_note: &str
         return format!(
             "RESULT status=ok op={op} file={} scope={} journal={} verified={} report={}{}{}",
             s(out, "path"), scope, journal, verified, rp.map(|p| p.display().to_string()).unwrap_or_else(|| "-".into()), cell_note, tape_note,
+        );
+    }
+    if op == "taskvec" || op == "compose" {
+        let verified = matches!(out.get("verified"), Some(J::Bool(true)));
+        let moved = u(sel, "tensors_changed")
+            .or_else(|| u(sel, "tensors_transplanted"))
+            .unwrap_or(0);
+        let lam = sel.get("lambda").and_then(|v| v.as_f64());
+        let lam_txt = lam.map(|l| format!(" lambda={l}")).unwrap_or_default();
+        let ident = u(sel, "tensors_identical").map(|x| format!(" identical={x}")).unwrap_or_default();
+        let exact_txt = match sel.get("exactness_at_lambda1") {
+            Some(e) => {
+                let on = matches!(e.get("applied"), Some(J::Bool(true)));
+                if on {
+                    format!(" exact1={}/{}", e.get("tensors_exact").and_then(|v| v.as_u64()).unwrap_or(0), e.get("tensors_checked").and_then(|v| v.as_u64()).unwrap_or(0))
+                } else {
+                    String::new()
+                }
+            }
+            None => String::new(),
+        };
+        return format!(
+            "RESULT status=ok op={op} output={} output_sha256={}{} moved={moved}{ident}{exact_txt} verified={verified} report={}{}{}",
+            s(out, "path"),
+            s(out, "sha256"),
+            lam_txt,
+            rp.map(|p| p.display().to_string()).unwrap_or_else(|| "-".into()),
+            cell_note,
+            tape_note,
         );
     }
     let experts = u(sel, "kept_count")
@@ -580,9 +663,12 @@ fn cmd_glue(o: &Opts, argv: &[String], witness_suppressed: bool) -> RunResult {
 }
 
 fn cmd_modify(o: &Opts, argv: &[String], witness_suppressed: bool) -> RunResult {
+    if o.ops.is_some() {
+        return cmd_modify_batch(o, argv, witness_suppressed);
+    }
     let op = "modify".to_string();
     let file = o.files.first().map(PathBuf::from).ok_or_else(|| err(&op, "modify needs a target GGUF path"))?;
-    let tensor = o.tensor.clone().ok_or_else(|| err(&op, "modify needs --tensor NAME"))?;
+    let tensor = o.tensor.clone().ok_or_else(|| err(&op, "modify needs --tensor NAME (or --ops FILE)"))?;
     let offset = o.offset.ok_or_else(|| err(&op, "modify needs --offset O (bytes, tensor-relative)"))?;
     let bsrc = o.bytes.clone().ok_or_else(|| err(&op, "modify needs --bytes HEX|@FILE"))?;
     let bytes = ops::parse_bytes_arg(&bsrc).map_err(|e| forge_err(&op, e))?;
@@ -597,6 +683,54 @@ fn cmd_modify(o: &Opts, argv: &[String], witness_suppressed: bool) -> RunResult 
     finish_op(&oc, outcome, &started_utc, &t0, argv, thermal, witness_suppressed)
 }
 
+fn cmd_modify_batch(o: &Opts, argv: &[String], witness_suppressed: bool) -> RunResult {
+    let op = "modify".to_string();
+    let file = o.files.first().map(PathBuf::from).ok_or_else(|| err(&op, "modify needs a target GGUF path"))?;
+    let src = o.ops.clone().ok_or_else(|| err(&op, "--ops missing"))?;
+    let (_label, ops) = ops::parse_ops_file(&src).map_err(|e| forge_err(&op, e))?;
+    let journal = ops::modify_journal_path(&file, o.journal.as_deref().map(Path::new), o.backup.as_deref().map(Path::new)).map_err(|e| forge_err(&op, e))?;
+    let thermal = report::thermal_precheck(o.max_temp.unwrap_or(DEFAULT_MAX_TEMP)).map_err(|e| forge_err(&op, e))?;
+    let t0 = Instant::now();
+    let started_utc = report::utc_now();
+    let outcome = ops::modify_ops_file(&file, &ops, &journal, o.sha).map_err(|e| forge_err(&op, e))?;
+    let mut oc = o.clone();
+    oc.journal = Some(journal.display().to_string());
+    finish_op(&oc, outcome, &started_utc, &t0, argv, thermal, witness_suppressed)
+}
+
+fn cmd_taskvec(o: &Opts, argv: &[String], witness_suppressed: bool) -> RunResult {
+    let op = "taskvec".to_string();
+    let base = o.files.first().map(PathBuf::from).ok_or_else(|| err(&op, "taskvec needs BASE TARGET paths"))?;
+    let target = o.files.get(1).map(PathBuf::from).ok_or_else(|| err(&op, "taskvec needs a TARGET path (second positional)"))?;
+    let output = o.output.clone().ok_or_else(|| err(&op, "taskvec needs -o/--output"))?;
+    let lambda = o.lambda.unwrap_or(1.0);
+    let thermal = report::thermal_precheck(o.max_temp.unwrap_or(DEFAULT_MAX_TEMP)).map_err(|e| forge_err(&op, e))?;
+    let t0 = Instant::now();
+    let started_utc = report::utc_now();
+    let outcome = ops::taskvec_file(
+        &base,
+        &target,
+        Path::new(&output),
+        lambda,
+        &o.tensors,
+        &o.layers,
+        o.max_replace_mib.unwrap_or(DEFAULT_MAX_REPLACE_MIB).saturating_mul(1 << 20),
+    )
+    .map_err(|e| forge_err(&op, e))?;
+    finish_op(o, outcome, &started_utc, &t0, argv, thermal, witness_suppressed)
+}
+
+fn cmd_compose(o: &Opts, argv: &[String], witness_suppressed: bool) -> RunResult {
+    let op = "compose".to_string();
+    let base = o.files.first().map(PathBuf::from).ok_or_else(|| err(&op, "compose needs BASE GGUF and a WEIGHT-DIFF REPORT path"))?;
+    let rep = o.files.get(1).map(PathBuf::from).ok_or_else(|| err(&op, "compose needs a weight-diff/v1 report path (second positional)"))?;
+    let output = o.output.clone().ok_or_else(|| err(&op, "compose needs -o/--output"))?;
+    let thermal = report::thermal_precheck(o.max_temp.unwrap_or(DEFAULT_MAX_TEMP)).map_err(|e| forge_err(&op, e))?;
+    let t0 = Instant::now();
+    let started_utc = report::utc_now();
+    let outcome = ops::compose_file(&base, &rep, Path::new(&output)).map_err(|e| forge_err(&op, e))?;
+    finish_op(o, outcome, &started_utc, &t0, argv, thermal, witness_suppressed)
+}
 fn cmd_undo(o: &Opts, argv: &[String], witness_suppressed: bool) -> RunResult {
     let op = "undo".to_string();
     let journal = o.files.first().map(PathBuf::from).ok_or_else(|| err(&op, "undo needs a JOURNAL path (positional)"))?;
